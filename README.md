@@ -37,8 +37,6 @@ fn main() -> ! {
 binx add github.com/binx-packages/cron
 ```
 
-It needs a BinX with private fields.
-
 ## Contents
 
 - [cron or queue?](#cron-or-queue)
