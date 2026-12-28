@@ -1,0 +1,36 @@
+/*
+  rules/settings.bx: how a rule is read. An inner part of the cron package: use
+  `import cron`.
+*/
+
+import time
+
+// When the clocks go forward over the time of a rule: 02:30 in Montreal, on
+// the night of March when 02:00 becomes 03:00.
+enum Skipped {
+  Soon = "soon"        // at once when they have, at 03:00
+  LeftOut = "left-out" // not that night
+}
+
+// When the clocks go back, and show the time of a rule twice: 01:30, on a
+// night of November.
+enum Repeated {
+  First = "first" // the first time only
+  Twice = "twice"
+}
+
+/*
+  A rule with a `*` in its hours, minutes or seconds is about how often, and
+  not about a time: it goes on through both changes, and `skipped` and
+  `repeated` say nothing about it.
+*/
+type Settings {
+  // Whose clocks. `none`: those of the time that is asked about.
+  zone: time.Zone? = none
+  skipped: Skipped = Soon
+  repeated: Repeated = First
+
+  // With both a day of the month and a weekday, both must be right. Cron
+  // takes either.
+  both_days: Bool = false
+}

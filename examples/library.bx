@@ -1,0 +1,37 @@
+/*
+  The nights of a library in Montreal: `binx run examples/library.bx`.
+
+  It shows the next moments of its rules, then runs quick ones for a few
+  seconds. Ctrl+C ends it earlier.
+*/
+
+import cron
+import time
+
+fn remind(run: cron.Run) -> ! {
+  print("  reminders of {run.at.format("HH:mm:ss")} are sent")
+}
+
+fn count_books(run: cron.Run) -> ! {
+  time.sleep(2500)
+  print("  the count of {run.at.format("HH:mm:ss")} is done")
+}
+
+fn main() -> ! {
+  let montreal = time.zone("America/Montreal")
+  for text in ["0 9 * * 1-5", "30 2 * * *", "0 18 LW * *", "0 0 * * sat#1"] {
+    let rule = cron.rule(text)
+    print("{text.pad_right(14, " ")} {rule.describe()}")
+    for t in rule.upcoming(montreal.now_in(), 3) {
+      print("{" ".repeat(15)}{t.iso()}")
+    }
+  }
+
+  let s = cron.start_with([
+    cron.job("reminders", "* * * * * *", remind)?,
+    cron.job("count", "* * * * * *", count_books)?
+  ], cron.Options(zone: montreal, tell: fn(e) => print(e.to_text())))?
+  time.sleep(5000)
+  print("stopping")
+  s.stop(3000)
+}

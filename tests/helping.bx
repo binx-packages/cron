@@ -1,0 +1,46 @@
+// What several tests use.
+
+import cron
+import time
+
+fn montreal() -> time.Zone! {
+  time.zone("America/Montreal")
+}
+
+// A moment as Montreal's clocks show it, with its offset: "2027-03-14T01:59:00-05:00".
+fn at(text: String) -> time.Time! {
+  time.parse(text)?.in_zone(montreal()?)
+}
+
+// The next moments of a rule in Montreal, as texts without the seconds.
+fn nexts(rule: String, from: String, count: Int) -> List[String]! {
+  texts(cron.rule(rule)?.upcoming(at(from)?, count))
+}
+
+fn texts(all: List[time.Time]) -> List[String] {
+  var out: List[String] = []
+  for t in all {
+    out.push(t.iso().slice(0, 16).replace("T", " "))
+  }
+  out
+}
+
+// What a rule that can't be read says; "" when it can.
+fn complaint(rule: String) -> String {
+  match cron.rule(rule) {
+    ok(_) -> ""
+    err(e) -> e.message
+  }
+}
+
+// A moment that may not exist, as a text.
+fn iso(t: time.Time?) -> String {
+  match t {
+    some(t) -> t.iso()
+    none -> "never"
+  }
+}
+
+fn year(t: time.Time?) -> Int {
+  (t ?? time.from_unix(0)).year()
+}

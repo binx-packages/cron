@@ -1,0 +1,59 @@
+/*
+  bench/speed.bx: nanoseconds for one answer, the best of some rounds. Go and
+  Rust do the same in bench/go and bench/rust; bench/run.sh compares them.
+*/
+
+import cron
+import time
+
+let ROUNDS = 7
+
+// What is asked, and how often in a round.
+let RULES = ["*/5 * * * *", "30 2 * * 1-5", "0 0 1 1,7 *", "0 0 29 2 *"]
+
+fn report(name: String, best: Int, each: Int, sum: Int) {
+  print("{name}\t{best / each}\t{sum}")
+}
+
+fn main() -> ! {
+  let montreal = time.zone("America/Montreal")
+  for text in RULES {
+    let rule = cron.rule(text)?
+    let start = time.from_unix(1_798_779_600).in_zone(montreal)
+
+    // Each moment is asked from the one before.
+    var best = 1 << 60
+    var sum = 0
+    for round in 0..ROUNDS {
+      let began = time.now_ns()
+      var at = start
+      sum = 0
+      for i in 0..20_000 {
+        match rule.next(at) {
+          some(t) -> at = t
+          none -> {}
+        }
+        if i % 50 == 49 {
+          sum += at.unix()
+          at = start
+        }
+      }
+      let took = time.now_ns() - began
+      best = took < best ? took : best
+    }
+    report("next of {text}", best, 20_000, sum)
+  }
+
+  var best = 1 << 60
+  var sum = 0
+  for round in 0..ROUNDS {
+    let began = time.now_ns()
+    sum = 0
+    for i in 0..5000 {
+      sum += cron.rule("*/10 9-17 1,15 jan-jun mon-fri")?.every_seconds() + 1
+    }
+    let took = time.now_ns() - began
+    best = took < best ? took : best
+  }
+  report("reading a rule", best, 5000, sum)
+}

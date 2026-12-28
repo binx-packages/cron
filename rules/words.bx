@@ -1,0 +1,310 @@
+/*
+  rules/words.bx: a rule in English. An inner part of the cron package: use
+  `import cron`.
+*/
+
+import rules.calendar.{ANY_YEAR, BOTH, DAYS, EVERY_DAY, FROM_LAST, HOURS, LAST, LAST_WEEKDAY, MINUTES, MONTHS, NEAREST, NTH, SECONDS, WEEKDAYS, WHICH_DAYS, YEARS}
+import rules.reading.{Read}
+
+let MONTH_NAMES = ["", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+let DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+let ORDER = ["first", "second", "third", "fourth", "fifth"]
+
+// So many times of the day are named one by one; more are told by a rule.
+let MOST_TIMES = 6
+
+// One field: `*`, every so many, from one value to another, or some values.
+private enum Shape {
+  All
+  Each(step: Int)
+  Between(from: Int, to: Int)
+  Some(values: List[Int])
+}
+
+fn describe(r: Read) -> String {
+  if r.every > 0 {
+    return "Every {length(r.every)}"
+  }
+
+  var parts = [times(r)]
+  for part in [days(r), months(r), years(r)] {
+    if part != "" {
+      parts.push(part)
+    }
+  }
+  let text = parts.join(", ")
+  "{text.slice(0, 1).upper()}{text.slice(1, text.len())}"
+}
+
+// ================================================================ the time of the day
+
+private fn times(r: Read) -> String {
+  let second = shape(r.fields[0], r.numbers[SECONDS], 60)
+  let minute = shape(r.fields[1], r.numbers[MINUTES], 60)
+  let hour = shape(r.fields[2], r.numbers[HOURS], 24)
+  match second {
+    Some(seconds) -> match minute {
+      Some(minutes) -> match hour {
+        Some(hours) -> if hours.len() * minutes.len() * seconds.len() <= MOST_TIMES {
+          var all: List[String] = []
+          for h in hours {
+            for m in minutes {
+              for s in seconds {
+                all.push(clock(h, m, s))
+              }
+            }
+          }
+          return "at {listed(all)}"
+        }
+        _ -> {}
+      }
+      _ -> {}
+    }
+    _ -> {}
+  }
+
+  var parts: List[String] = []
+  let at_zero = is_only(second, 0)
+  if not at_zero {
+    parts.push(match second {
+      All -> "every second"
+      Each(step) -> "every {step} seconds"
+      Between(from, to) -> "every second from {from} to {to}"
+      Some(values) -> "at {counted(values, "second")} past the minute"
+    })
+  }
+
+  // "Every 10 minutes", "at 15 minutes past the hour".
+  let on_the_hour = is_only(minute, 0)
+  match minute {
+    All -> if at_zero {
+      parts.push("every minute")
+    }
+    Each(step) -> parts.push("every {step} minutes")
+    Between(from, to) -> parts.push("every minute from {from} to {to} past the hour")
+    Some(values) -> match hour {
+      All -> parts.push(on_the_hour ? "every hour, on the hour" : "at {counted(values, "minute")} past every hour")
+      Each(step) -> parts.push("every {step} hours, {on_the_hour ? "on the hour" : "at {counted(values, "minute")} past"}")
+      _ -> parts.push(on_the_hour ? "on the hour" : "at {counted(values, "minute")} past the hour")
+    }
+  }
+  let end = on_the_hour ? ":00" : ":59"
+  match hour {
+    All -> {}
+    Each(step) -> match minute {
+      Some(_) -> {}
+      _ -> parts.push("in every {ordinal(step)} hour from 00:00")
+    }
+    Between(from, to) -> parts.push("from {two(from)}:00 to {two(to)}{end}")
+    Some(values) -> {
+      var all: List[String] = []
+      for h in values {
+        all.push(on_the_hour ? "{two(h)}:00" : "{two(h)}:00 to {two(h)}:59")
+      }
+      parts.push("{on_the_hour ? "at" : "from"} {listed(all)}")
+    }
+  }
+  parts.join(", ")
+}
+
+private fn is_only(s: Shape, n: Int) -> Bool {
+  match s {
+    Some(values) -> values.len() == 1 and values[0] == n
+    _ -> false
+  }
+}
+
+private fn clock(h: Int, m: Int, s: Int) -> String {
+  "{two(h)}:{two(m)}{s == 0 ? "" : ":{two(s)}"}"
+}
+
+private fn two(n: Int) -> String {
+  "{n}".pad_left(2, "0")
+}
+
+// "1 minute", "5 and 35 minutes".
+private fn counted(values: List[Int], what: String) -> String {
+  var all: List[String] = []
+  for v in values {
+    all.push("{v}")
+  }
+  "{listed(all)} {what}{values.len() == 1 and values[0] == 1 ? "" : "s"}"
+}
+
+// ================================================================ the days
+
+private fn days(r: Read) -> String {
+  let which = r.numbers[WHICH_DAYS]
+  if which == EVERY_DAY {
+    return ""
+  }
+  let dates = days_of_month(r)
+  let weekdays = days_of_week(r)
+  if dates == "" or weekdays == "" {
+    return dates == "" ? weekdays : dates
+  }
+  which == BOTH ? "{dates}, and only {weekdays}" : "{dates} or {weekdays}"
+}
+
+private fn days_of_month(r: Read) -> String {
+  if r.fields[3] == "*" or r.fields[3] == "?" {
+    return ""
+  }
+  var all: List[String] = []
+  match shape(r.fields[3], r.numbers[DAYS], 0) {
+    Between(from, to) -> return "from the {ordinal(from)} to the {ordinal(to)} of the month"
+    Each(step) -> return "every {step} days from the 1st of the month"
+    All -> {}
+    Some(values) -> for d in values {
+      all.push("the {ordinal(d)}")
+    }
+  }
+  for d in bits(r.numbers[NEAREST]) {
+    all.push("the working day nearest to the {ordinal(d)}")
+  }
+  if r.numbers[LAST_WEEKDAY] != 0 {
+    all.push("the last working day")
+  }
+  for d in bits(r.numbers[FROM_LAST]) {
+    all.push(d == 0 ? "the last day" : "the {ordinal(d)} day before the last")
+  }
+  "on {listed(all)} of the month"
+}
+
+private fn days_of_week(r: Read) -> String {
+  if r.fields[5] == "*" or r.fields[5] == "?" {
+    return ""
+  }
+  let plain = r.numbers[WEEKDAYS]
+  let run = whole_run(plain)
+  if run.len() > 2 {
+    return "from {DAY_NAMES[run[0]]} to {DAY_NAMES[run[run.len() - 1]]}"
+  }
+
+  // Monday first, as in a week of work.
+  var all: List[String] = []
+  for d in 1..8 {
+    if plain >> (d % 7) & 1 != 0 {
+      all.push(DAY_NAMES[d])
+    }
+  }
+  var special: List[String] = []
+  for bit in bits(r.numbers[NTH]) {
+    special.push("the {ORDER[bit / 7]} {DAY_NAMES[bit % 7]}")
+  }
+  for d in bits(r.numbers[LAST]) {
+    special.push("the last {DAY_NAMES[d]}")
+  }
+  if special.len() == 0 {
+    return "on {listed(all)}"
+  }
+  for one in special {
+    all.push(one)
+  }
+  "on {listed(all)} of the month"
+}
+
+// The weekdays, when they follow each other: Friday to Monday too.
+private fn whole_run(days: Int) -> List[Int] {
+  for start in [1, 2, 3, 4, 5, 6, 0] {
+    var run: List[Int] = []
+    var d = start
+    while run.len() < 7 and days >> d & 1 != 0 {
+      run.push(d)
+      d = (d + 1) % 7
+    }
+    if run.len() > 0 and run.len() == bits(days).len() {
+      return run
+    }
+  }
+  []
+}
+
+private fn months(r: Read) -> String {
+  match shape(r.fields[4], r.numbers[MONTHS], 1) {
+    All, Each(_) -> ""
+    Between(from, to) -> "from {MONTH_NAMES[from]} to {MONTH_NAMES[to]}"
+    Some(values) -> "in {month_names(values)}"
+  }
+}
+
+private fn month_names(values: List[Int]) -> String {
+  var all: List[String] = []
+  for m in values {
+    all.push(MONTH_NAMES[m])
+  }
+  listed(all)
+}
+
+private fn years(r: Read) -> String {
+  if r.numbers[ANY_YEAR] != 0 {
+    return ""
+  }
+  var all: List[String] = []
+  for i in 0..4 {
+    for bit in bits(r.numbers[YEARS + i]) {
+      all.push("{1970 + 60 * i + bit}")
+    }
+  }
+  let field = r.fields[6]
+  if all.len() < 4 or field.contains(",") {
+    return "in {listed(all)}"
+  }
+  let whole = "from {all[0]} to {all[all.len() - 1]}"
+  field.contains("/") ? "every {field.slice((field.find("/") ?? 0) + 1, field.len())} years {whole}" : whole
+}
+
+// ================================================================ parts
+
+// `size`: a step that this can't be divided by isn't "every so many", since it
+// starts again: */40 is at 0 and at 40. 0: any step is.
+private fn shape(field: String, numbers: Int, size: Int) -> Shape {
+  let values = bits(numbers)
+  if field == "*" or field == "?" or field == "*/1" {
+    return All
+  }
+  if field.starts_with("*/") and not field.contains(",") and values.len() > 1 and size % (values[1] - values[0]) == 0 {
+    return Each(values[1] - values[0])
+  }
+  if field.contains("-") and not field.contains(",") and not field.contains("/") and values.len() > 2 {
+    return Between(values[0], values[values.len() - 1])
+  }
+  Some(values)
+}
+
+private fn bits(numbers: Int) -> List[Int] {
+  var out: List[Int] = []
+  for i in 0..62 {
+    if numbers >> i & 1 != 0 {
+      out.push(i)
+    }
+  }
+  out
+}
+
+// "a", "a and b", "a, b and c".
+private fn listed(all: List[String]) -> String {
+  let last = all.len() - 1
+  last < 1 ? all.join("") : "{all.slice(0, last).join(", ")} and {all[last]}"
+}
+
+private fn ordinal(n: Int) -> String {
+  let teens = n % 100 >= 11 and n % 100 <= 13
+  let end = teens ? "th" : n % 10 == 1 ? "st" : n % 10 == 2 ? "nd" : n % 10 == 3 ? "rd" : "th"
+  "{n}{end}"
+}
+
+// 5400 is "1 hour and 30 minutes".
+private fn length(seconds: Int) -> String {
+  var all: List[String] = []
+  var left = seconds
+  for unit in [86_400, 3600, 60, 1] {
+    let n = left / unit
+    let name = unit == 86_400 ? "day" : unit == 3600 ? "hour" : unit == 60 ? "minute" : "second"
+    if n > 0 {
+      all.push("{n} {name}{n == 1 ? "" : "s"}")
+    }
+    left -= n * unit
+  }
+  all.len() == 1 and all[0].starts_with("1 ") ? all[0].slice(2, all[0].len()) : listed(all)
+}

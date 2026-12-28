@@ -1,0 +1,313 @@
+/*
+  rules/reading.bx: a rule from its text. An inner part of the cron package:
+  use `import cron`.
+*/
+
+import rules.calendar.{ANY_YEAR, BOTH, BY_DATE, BY_WEEKDAY, DAYS, EITHER, EVERY_DAY, FROM_LAST, HOURS, LAST, LAST_WEEKDAY, MINUTES, MONTHS, NEAREST, NTH, SECONDS, WEEKDAYS, WHICH_DAYS, YEARS}
+
+// What a text says.
+type Read {
+  // For rules/calendar.bx.
+  numbers: List[Int]
+
+  // Each field as it was written, the seconds first; none for `@every`.
+  fields: List[String]
+
+  // About how often, and not about a time: see Settings.
+  wild: Bool
+
+  // `@every`: so many seconds; else 0.
+  every: Int
+}
+
+private type Field {
+  name: String
+  low: Int
+  high: Int
+  at: Int             // where its bits go
+  names: List[String] // for `low` and the ones after it
+}
+
+let FIELDS = [
+  Field("second", 0, 59, SECONDS, []),
+  Field("minute", 0, 59, MINUTES, []),
+  Field("hour", 0, 23, HOURS, []),
+  Field("day", 1, 31, DAYS, []),
+  Field("month", 1, 12, MONTHS, MONTH_NAMES),
+  Field("weekday", 0, 7, WEEKDAYS, DAY_NAMES),
+  Field("year", 1970, 2199, YEARS, [])
+]
+
+// What a `*` alone allows; the years have ANY_YEAR.
+let ALL = [(1 << 60) - 1, (1 << 60) - 1, (1 << 24) - 1, (1 << 32) - 2, (1 << 13) - 2, 127, 0]
+
+let MONTH_NAMES = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+let DAY_NAMES = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+
+// ================================================================ the whole text
+
+fn read(text: String, both_days: Bool) -> Read! {
+  if text.len() > 1000 {
+    return Invalid("cron: a rule of {text.len()} letters")
+  }
+  let clean = text.replace("\t", " ").trim().lower()
+  if clean.starts_with("@every ") {
+    return Read([], [], true, duration(clean.slice(7, clean.len()).trim()))
+  }
+
+  let written = match clean {
+    "@yearly", "@annually" -> "0 0 1 1 *"
+    "@monthly" -> "0 0 1 * *"
+    "@weekly" -> "0 0 * * 0"
+    "@daily", "@midnight" -> "0 0 * * *"
+    "@hourly" -> "0 * * * *"
+    _ -> clean
+  }
+  if written.starts_with("@") {
+    return Invalid("cron: {shown(clean)} isn't a name of a rule. There are @yearly, @monthly, @weekly, @daily, @hourly and @every 90s{clean == "@reboot" ? ". For work at the start of the program: cron.Job(at_start: true)" : ""}")
+  }
+
+  // The seconds may be left out.
+  var parts: List[String] = []
+  for part in written.split(" ") {
+    if part != "" {
+      parts.push(part)
+    }
+  }
+  var fields: List[String] = parts.len() == 5 ? ["0"] : []
+  for part in parts {
+    fields.push(part)
+  }
+  if fields.len() == 6 {
+    fields.push("*")
+  }
+  if fields.len() != 7 {
+    return Invalid("cron: a rule has 5 parts (minute hour day month weekday), or 6 with the seconds first, or 7 with the year last, and {shown(text)} has {parts.len()}")
+  }
+
+  var numbers = List.filled(YEARS + 4, 0)
+  for i in 0..7 {
+    if fields[i] == "*" {
+      numbers[FIELDS[i].at] = ALL[i]
+      continue
+    }
+    for item in fields[i].split(",") {
+      numbers = with_item(numbers, FIELDS[i], item)
+    }
+  }
+
+  // 7 is Sunday too, and fri-mon is 5 to 8.
+  numbers[WEEKDAYS] = (numbers[WEEKDAYS] | numbers[WEEKDAYS] >> 7) & 127
+  numbers[ANY_YEAR] = is_any(fields[6]) ? 1 : 0
+  numbers[WHICH_DAYS] = if is_any(fields[3]) {
+    is_any(fields[5]) ? EVERY_DAY : BY_WEEKDAY
+  } else if is_any(fields[5]) {
+    BY_DATE
+  } else {
+    both_days ? BOTH : EITHER
+  }
+  Read(numbers, fields, fields[0].contains("*") or fields[1].contains("*") or fields[2].contains("*"), 0)
+}
+
+// Whether a field allows everything.
+private fn is_any(field: String) -> Bool {
+  for item in field.split(",") {
+    if item == "*" or item == "?" or item == "*/1" {
+      return true
+    }
+  }
+  false
+}
+
+// "90s", "1h30m" or "2d" in seconds.
+private fn duration(text: String) -> Int! {
+  var seconds = 0
+  var number = ""
+  for i in 0..text.len() {
+    let letter = text.byte(i)
+    if letter >= 48 and letter <= 57 {
+      number = "{number}{letter - 48}"
+    } else {
+      let unit = match letter {
+        100 -> 86_400 // d
+        104 -> 3600   // h
+        109 -> 60     // m
+        115 -> 1      // s
+        _ -> 0
+      }
+      if unit == 0 or number == "" or number.len() > 8 {
+        return no_duration(text)
+      }
+      seconds += (number.to_int() ?? 0) * unit
+      number = ""
+    }
+  }
+  if seconds < 1 or number != "" {
+    return no_duration(text)
+  }
+  seconds
+}
+
+private fn no_duration(text: String) -> Int! {
+  return Invalid("cron: {shown(text)} isn't how often: @every takes 90s, 5m, 1h30m or 2d")
+}
+
+// ================================================================ one item of a field
+
+// The numbers with what one item of a field allows.
+private fn with_item(given: List[Int], f: Field, item: String) -> List[Int]! {
+  if item == "" {
+    return wrong(f, item, "is empty")
+  }
+  let special: List[Int]? = f.at == DAYS ? day_item(given, item) : f.at == WEEKDAYS ? weekday_item(given, f, item) : none
+  match special {
+    some(numbers) -> return numbers
+    none -> {}
+  }
+
+  let slash = item.find("/") ?? item.len()
+  let base = item.slice(0, slash)
+  var step = 1
+  if slash < item.len() {
+    step = number(item.slice(slash + 1, item.len())) ?? 0
+    if step < 1 or step > f.high {
+      return wrong(f, item, "has a step that isn't from 1 to {f.high}")
+    }
+  }
+
+  var from = f.low
+  var to = f.at == WEEKDAYS ? 6 : f.high
+  if base != "*" and not (base == "?" and (f.at == DAYS or f.at == WEEKDAYS)) {
+    let dash = base.find("-") ?? base.len()
+    from = value(f, item, base.slice(0, dash))
+    if dash < base.len() {
+      to = value(f, item, base.slice(dash + 1, base.len()))
+      if from > to and f.at != WEEKDAYS {
+        return wrong(f, item, "goes backwards. For the rest and the start, write two: {from}-{f.high},{f.low}-{to}")
+      }
+    } else if slash == item.len() {
+      to = from
+    }
+  }
+
+  // Weekdays go round: fri-mon.
+  var numbers = given
+  let end = from > to ? to + 7 : to
+  if f.at == YEARS {
+    for v in from..end + 1 {
+      if (v - from) % step == 0 {
+        let i = YEARS + (v - 1970) / 60
+        numbers[i] = numbers[i] | 1 << (v - 1970) % 60
+      }
+    }
+  } else {
+    numbers[f.at] = numbers[f.at] | every(from, end, step)
+  }
+  numbers
+}
+
+// A bit for each value; those of weekdays go up to 13, and `read` brings the
+// second week into the first.
+private fn every(from: Int, to: Int, step: Int) -> Int {
+  var bits = 0
+  var v = from
+  while v <= to {
+    bits = bits | 1 << v
+    v += step
+  }
+  bits
+}
+
+// L, L-3, LW and 15W; none for any other item.
+private fn day_item(given: List[Int], item: String) -> List[Int]?! {
+  var numbers = given
+  if item == "l" {
+    numbers[FROM_LAST] = numbers[FROM_LAST] | 1
+    return numbers
+  }
+  if item == "lw" or item == "wl" {
+    numbers[LAST_WEEKDAY] = 1
+    return numbers
+  }
+  if item.starts_with("l-") {
+    let before = number(item.slice(2, item.len())) ?? 0
+    if before < 1 or before > 30 {
+      return Invalid("cron: the day {shown(item)}: L-1 to L-30 are the days before the last one")
+    }
+    numbers[FROM_LAST] = numbers[FROM_LAST] | 1 << before
+    return numbers
+  }
+  if item.ends_with("w") {
+    let day = number(item.slice(0, item.len() - 1)) ?? 0
+    if day < 1 or day > 31 {
+      return Invalid("cron: the day {shown(item)}: 1W to 31W are the weekdays nearest to a day")
+    }
+    numbers[NEAREST] = numbers[NEAREST] | 1 << day
+    return numbers
+  }
+  none
+}
+
+// fri#2, 5L and fri#L; none for any other item.
+private fn weekday_item(given: List[Int], f: Field, item: String) -> List[Int]?! {
+  let hash = item.find("#") ?? -1
+  if hash < 0 and not item.ends_with("l") {
+    return none
+  }
+  var numbers = given
+  let day = value(f, item, item.slice(0, hash < 0 ? item.len() - 1 : hash)) % 7
+  let which = hash < 0 ? "l" : item.slice(hash + 1, item.len())
+  if which == "l" {
+    numbers[LAST] = numbers[LAST] | 1 << day
+    return numbers
+  }
+  let n = number(which) ?? 0
+  if n < 1 or n > 5 {
+    return Invalid("cron: the weekday {shown(item)}: #1 to #5 are the first to the fifth of the month, and #L the last")
+  }
+  numbers[NTH] = numbers[NTH] | 1 << (7 * (n - 1) + day)
+  numbers
+}
+
+// A number or a name of a field.
+private fn value(f: Field, item: String, text: String) -> Int! {
+  for i in 0..f.names.len() {
+    if f.names[i] == text {
+      return f.low + i
+    }
+  }
+  match number(text) {
+    some(n) -> if n >= f.low and n <= f.high {
+      return n
+    }
+    none -> {}
+  }
+  let names = f.names.len() > 0 ? ", or {f.names[0].upper()} to {f.names[f.names.len() - 1].upper()}" : ""
+  wrong(f, item, "isn't {f.low} to {f.high}{names}")
+}
+
+private fn wrong[T](f: Field, item: String, what: String) -> T! {
+  return Invalid("cron: the {f.name} {shown(item)} {what}")
+}
+
+// Digits only: `to_int` takes "+5" and spaces too.
+private fn number(text: String) -> Int? {
+  if text == "" or text.len() > 8 {
+    return none
+  }
+  for i in 0..text.len() {
+    if text.byte(i) < 48 or text.byte(i) > 57 {
+      return none
+    }
+  }
+  text.to_int()
+}
+
+// A text for a message: only its start when it's long.
+private fn shown(text: String) -> String {
+  var end = text.len() > 60 ? 60 : text.len()
+  while end < text.len() and text.byte(end) & 0xC0 == 0x80 {
+    end--
+  }
+  "\"{text.slice(0, end)}{end < text.len() ? "..." : ""}\""
+}

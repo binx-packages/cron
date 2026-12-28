@@ -1,0 +1,448 @@
+/*
+  running/scheduler.bx: a process that starts the work of jobs in time. An
+  inner part of the cron package: use `import cron`.
+
+  The process owns the jobs, and hears of everything as a message (Ask). Each
+  run is a process of its own, so a crash there stays there, and a second one
+  (`watch_run`) tells how it ended.
+*/
+
+import io
+import running.jobs.{Event, Job, Run, Status, What}
+import running.plan
+import os
+import process
+import time
+
+// The longest sleep: a clock that somebody sets is seen after this.
+let LONGEST_MS = 30_000
+
+// Runs that wait for the one before, for one job.
+let MOST_WAITING = 1000
+
+// Events that nobody took yet; more are dropped.
+let MOST_EVENTS = 1000
+
+type Options {
+  // Whose clocks, for rules that don't say. `none`: UTC.
+  zone: time.Zone? = none
+
+  // Hears of every event, one after the other, in a process of its own. `none`:
+  // what went wrong goes to the error output.
+  tell: (fn(Event))? = none
+}
+
+private enum Ask {
+  Add(job: Job, reply: Channel[Bool])
+  Remove(name: String, reply: Channel[Bool])
+  Now(name: String, reply: Channel[Bool])
+  Pause(name: String, paused: Bool, reply: Channel[Bool])
+  All(reply: Channel[List[Status]])
+  Stop(ms: Int, reply: Channel[List[String]])
+
+  // Of a run.
+  Told(id: Int, message: String)
+  Ended(id: Int, how: process.Exit)
+}
+
+// ================================================================ for its users
+
+// A scheduler that is running. A copy is the same one.
+type Scheduler {
+  private asks: Channel[Ask]
+
+  // From now on. No other job may have its name.
+  fn add(self, job: Job) -> ! {
+    if job.name == "" {
+      return Invalid("cron: a job needs a name")
+    }
+    if not self.yes(fn(reply) => Add(job, reply)) {
+      return Invalid("cron: there is a job \"{job.name}\" already, or the scheduler has stopped")
+    }
+  }
+
+  // No new runs; those that are going go on. NotFound without such a job, as
+  // the next three.
+  fn remove(self, name: String) -> ! {
+    self.known(name, fn(reply) => Remove(name, reply))
+  }
+
+  // A run right now, as if it were due: `busy` counts.
+  fn run_now(self, name: String) -> ! {
+    self.known(name, fn(reply) => Now(name, reply))
+  }
+
+  // No runs until `resume`; the moments in between are not lost ones.
+  fn pause(self, name: String) -> ! {
+    self.known(name, fn(reply) => Pause(name, true, reply))
+  }
+
+  fn resume(self, name: String) -> ! {
+    self.known(name, fn(reply) => Pause(name, false, reply))
+  }
+
+  // Every job as it is now, in the order they were added.
+  fn jobs(self) -> List[Status] {
+    let reply: Channel[List[Status]] = channel(1)
+    self.asks.send(All(reply))
+    reply.receive() ?? []
+  }
+
+  // Starts nothing more, gives what is going `ms` milliseconds to end, and stops
+  // the rest. The names of the jobs that it had to stop.
+  @ignorable
+  fn stop(self, ms: Int) -> List[String] {
+    let reply: Channel[List[String]] = channel(1)
+    self.asks.send(Stop(ms, reply))
+    reply.receive() ?? []
+  }
+
+  // Waits for Ctrl+C or a request to stop (what Docker and systemd send), then
+  // stops as `stop` does: for the end of `main`.
+  @ignorable
+  fn run_until_stopped(self, ms: Int) -> List[String] {
+    let _ = os.listen_signals(6).receive()
+    self.stop(ms)
+  }
+
+  private fn known(self, name: String, ask: fn(Channel[Bool]) -> Ask) -> ! {
+    if not self.yes(ask) {
+      return NotFound("cron: there is no job \"{name}\"")
+    }
+  }
+
+  private fn yes(self, ask: fn(Channel[Bool]) -> Ask) -> Bool {
+    let reply: Channel[Bool] = channel(1)
+    self.asks.send(ask(reply))
+    reply.receive() ?? false
+  }
+}
+
+fn start(jobs: List[Job], options: Options) -> Scheduler! {
+  let asks: Channel[Ask] = channel()
+  let events: Channel[Event] = channel(MOST_EVENTS)
+  let teller = spawn tell_all(events, options.tell)
+  let zone = options.zone ?? time.utc_zone()
+  spawn serve(State(asks, events, teller, zone, time.now().in_zone(zone)))
+
+  let s = Scheduler(asks)
+  for job in jobs {
+    s.add(job)?
+  }
+  s
+}
+
+// ================================================================ the process
+
+private type State {
+  asks: Channel[Ask]
+  events: Channel[Event]
+  teller: Process
+  zone: time.Zone
+  seen: time.Time // the clock, the last time it was looked at
+  jobs: List[Kept] = []
+  going: List[Going] = []
+  ids: Int = 0
+  stopped: Bool = false
+}
+
+private type Kept {
+  job: Job
+  next: time.Time?
+  last: time.Time?
+  waiting: List[Run] = []
+  paused: Bool = false
+  runs: Int = 0
+  problems: Int = 0
+}
+
+private type Going {
+  id: Int
+  run: Run
+  process: Process
+  began: Int       // time.now_ms()
+  message: String? // the error it returned
+}
+
+private fn serve(first: State) {
+  var s = first
+  while true {
+    s = started(s)
+    match s.asks.receive_within(sleep_ms(s)) {
+      Message(ask) -> match ask {
+        Stop(ms, reply) -> {
+          let left = left_over(s, ms)
+          s.jobs = []
+          s.going = []
+          s.stopped = true
+          reply.send(left)
+        }
+        _ -> s = answered(s, ask)
+      }
+      _ -> {}
+    }
+  }
+}
+
+// Until the next job is due.
+private fn sleep_ms(s: State) -> Int {
+  let now = time.now()
+  var ms = LONGEST_MS
+  for k in s.jobs {
+    match k.next {
+      some(t) -> if not k.paused {
+        // Rounded up: waking early would be for nothing.
+        let left = (t.ns - now.ns + 999_999) / 1_000_000
+        ms = left < 0 ? 0 : left < ms ? left : ms
+      }
+      none -> {}
+    }
+  }
+  ms
+}
+
+// Starts what is due.
+private fn started(before: State) -> State {
+  var s = before
+  let now = time.now().in_zone(s.zone)
+  let seen = s.seen
+  s.seen = now
+  for i in 0..s.jobs.len() {
+    let k = s.jobs[i]
+    if not k.paused {
+      match k.next {
+        some(next) -> {
+          let p = plan.plan(k.job.rule, next, seen, now, k.job.lost)
+          s.jobs[i].next = p.next
+          if p.runs.len() == 0 and p.lost > 0 {
+            tell(s, Event(k.job.name, next, jobs.Missed(p.lost)))
+          }
+          for at in p.runs {
+            s = begun(s, i, Run(k.job.name, at, p.lost))
+          }
+        }
+        none -> {}
+      }
+    }
+  }
+  s
+}
+
+// A run of the job at `i`, as `busy` allows.
+private fn begun(before: State, i: Int, run: Run) -> State {
+  var s = before
+  if s.stopped {
+    return s
+  }
+
+  let job = s.jobs[i].job
+  var busy = false
+  for g in s.going {
+    if g.run.job == job.name {
+      busy = true
+      if job.busy == jobs.StopOther {
+        g.process.stop_with("the next run began")
+      }
+    }
+  }
+  if busy and job.busy == jobs.LeaveOut or job.busy == jobs.Wait and s.jobs[i].waiting.len() >= MOST_WAITING {
+    tell(s, Event(job.name, run.at, jobs.Overlapped))
+    return s
+  }
+  if busy and job.busy == jobs.Wait {
+    s.jobs[i].waiting.push(run)
+    return s
+  }
+
+  s.ids++
+  let p = spawn work(job.work, run, s.ids, s.asks)
+  spawn watch_run(p, s.ids, job.limit, s.asks)
+  s.going.push(Going(s.ids, run, p, time.now_ms(), none))
+  s.jobs[i].last = run.at
+  s.jobs[i].runs++
+  tell(s, Event(job.name, run.at, jobs.Began))
+  s
+}
+
+private fn work(what: fn(Run) -> !, run: Run, id: Int, asks: Channel[Ask]) {
+  match what(run) {
+    ok -> {}
+    err(e) -> asks.send(Told(id, e.message))
+  }
+}
+
+private fn watch_run(p: Process, id: Int, limit: Int, asks: Channel[Ask]) {
+  if limit > 0 {
+    match p.wait_within(limit) {
+      some(_) -> {}
+      none -> p.stop_with("it took more than {limit} ms, its limit")
+    }
+  }
+  asks.send(Ended(id, p.wait()))
+}
+
+private fn place(s: State, name: String) -> Int? {
+  for i in 0..s.jobs.len() {
+    if s.jobs[i].job.name == name {
+      return i
+    }
+  }
+  none
+}
+
+private fn answered(before: State, ask: Ask) -> State {
+  var s = before
+  match ask {
+    Add(job, reply) -> {
+      let new = not s.stopped and (place(s, job.name) ?? -1) < 0
+      if new {
+        s.jobs.push(Kept(job, job.rule.next((job.last ?? s.seen).in_zone(s.zone)), job.last))
+        if job.at_start {
+          s = begun(s, s.jobs.len() - 1, Run(job.name, whole(s.seen)))
+        }
+      }
+      reply.send(new)
+    }
+    Remove(name, reply) -> match place(s, name) {
+      some(i) -> {
+        let _ = s.jobs.remove_at(i)
+        reply.send(true)
+      }
+      none -> reply.send(false)
+    }
+    Now(name, reply) -> match place(s, name) {
+      some(i) -> {
+        s = begun(s, i, Run(name, whole(time.now().in_zone(s.zone))))
+        reply.send(true)
+      }
+      none -> reply.send(false)
+    }
+    Pause(name, paused, reply) -> match place(s, name) {
+      some(i) -> {
+        if s.jobs[i].paused and not paused {
+          s.jobs[i].next = s.jobs[i].job.rule.next(time.now().in_zone(s.zone))
+        }
+        s.jobs[i].paused = paused
+        reply.send(true)
+      }
+      none -> reply.send(false)
+    }
+    All(reply) -> reply.send(statuses(s))
+    Told(id, message) -> for i in 0..s.going.len() {
+      if s.going[i].id == id {
+        s.going[i].message = message
+      }
+    }
+    Ended(id, how) -> s = ended(s, id, how)
+    Stop(_, _) -> {}
+  }
+  s
+}
+
+// The second it's in, as the moments of rules are.
+private fn whole(t: time.Time) -> time.Time {
+  time.from_unix(t.unix()).in_zone(t.zone ?? time.utc_zone())
+}
+
+private fn statuses(s: State) -> List[Status] {
+  var out: List[Status] = []
+  for k in s.jobs {
+    var going = 0
+    for g in s.going {
+      if g.run.job == k.job.name {
+        going++
+      }
+    }
+    out.push(Status(k.job.name, k.job.rule, k.next, k.last, going, k.waiting.len(), k.paused, k.runs, k.problems))
+  }
+  out
+}
+
+// A run is over: tells it, and starts one that waited for it.
+private fn ended(before: State, id: Int, how: process.Exit) -> State {
+  var s = before
+  var i = 0
+  while s.going[i].id != id {
+    i++
+  }
+  let g = s.going.remove_at(i)
+  let what = outcome(g, how)
+  tell(s, Event(g.run.job, g.run.at, what, time.now_ms() - g.began))
+
+  match place(s, g.run.job) {
+    some(k) -> {
+      match what {
+        Done -> {}
+        _ -> s.jobs[k].problems++
+      }
+      if s.jobs[k].waiting.len() > 0 {
+        let run = s.jobs[k].waiting.remove_at(0)
+        s = begun(s, k, run)
+      }
+    }
+    none -> {}
+  }
+  s
+}
+
+private fn outcome(g: Going, how: process.Exit) -> What {
+  match how {
+    Finished -> match g.message {
+      some(message) -> jobs.Failed(message)
+      none -> jobs.Done
+    }
+    Crashed(message) -> jobs.Crashed(message)
+    Stopped(reason) -> jobs.Stopped(reason)
+  }
+}
+
+// Ends everything, and gives the names of the jobs it had to stop.
+private fn left_over(before: State, ms: Int) -> List[String] {
+  var s = before
+  s.stopped = true
+  for i in 0..s.jobs.len() {
+    s.jobs[i].waiting = []
+  }
+
+  var names: List[String] = []
+  let end = time.now_ms() + ms
+  while s.going.len() > 0 {
+    // Once they're told to stop, they end by themselves.
+    let left = end - time.now_ms()
+    match s.asks.receive_within(names.len() > 0 ? LONGEST_MS : left > 0 ? left : 0) {
+      Message(ask) -> s = answered(s, ask)
+      _ -> if names.len() == 0 {
+        for g in s.going {
+          names.push(g.run.job)
+          g.process.stop_with("the scheduler stopped")
+        }
+      }
+    }
+  }
+
+  // What happened is told before the program ends, if it doesn't take long.
+  s.events.close()
+  let _ = s.teller.wait_within(1000)
+  names
+}
+
+// ================================================================ telling
+
+private fn tell(s: State, e: Event) {
+  let _ = s.events.send_within(e, 0)
+}
+
+private fn tell_all(events: Channel[Event], tell: (fn(Event))?) {
+  for e in events {
+    match tell {
+      some(f) -> {
+        // A crash there is no reason to be silent from then on.
+        let p = spawn f(e)
+        p.wait()
+      }
+      none -> if e.is_problem() {
+        io.print_error("cron: {e.to_text()}")
+      }
+    }
+  }
+}

@@ -1,0 +1,9 @@
+cron, a BinX package
+Copyright 2026 Israel Pereira and the BinX contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Used by the tests only, and made by programs in tools/: tests/data/go.jsonl
+holds the moments that github.com/robfig/cron/v3 finds for random rules, and
+tests/data/rust.jsonl those of the Rust crate croner 3. No code of these is in
+this product.

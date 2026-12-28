@@ -1,0 +1,54 @@
+/*
+  cron: work at certain hours, for BinX.
+
+    import cron
+
+    let rule = cron.rule("30 2 * * 1-5")?        // 02:30, from Monday to Friday
+    rule.next(time.now())                        // when that is
+    rule.describe()                              // "At 02:30, from Monday to Friday"
+
+    let s = cron.start([
+      cron.job("backup", "30 2 * * *", backup)?, // fn(cron.Run) -> !
+      cron.job("mail", "@every 5m", send_mail)?
+    ])?
+    s.run_until_stopped(30_000)
+
+  Runs live in the memory of one program. For work that must survive it, or that
+  many machines share, use the package `queue`, which has schedules too.
+
+  This file is the door. Rules are in rules/, the scheduler in running/.
+*/
+
+export rules.rule.{Rule}
+export rules.settings.{Repeated, Settings, Skipped}
+export running.jobs.{Busy, Event, Job, Lost, Run, Status, What}
+export running.scheduler.{Options, Scheduler}
+
+// ================================================================ rules
+
+// A rule of 5 parts (minute hour day month weekday), of 6 with the seconds
+// first, or of 7 with the year last; or @daily and the like, or @every 90s.
+fn rule(text: String) -> Rule! {
+  rule.rule(text, Settings())
+}
+
+// With a time zone, and what to do when its clocks change.
+fn rule_with(text: String, settings: Settings) -> Rule! {
+  rule.rule(text, settings)
+}
+
+// ================================================================ work
+
+// Work with a rule; its other fields are settings that you can change.
+fn job(name: String, rule_: String, work: fn(Run) -> !) -> Job! {
+  Job(name, rule(rule_)?, work)
+}
+
+// A scheduler that is running.
+fn start(jobs: List[Job]) -> Scheduler! {
+  scheduler.start(jobs, Options())
+}
+
+fn start_with(jobs: List[Job], options: Options) -> Scheduler! {
+  scheduler.start(jobs, options)
+}

@@ -1,0 +1,209 @@
+// What a rule's text means.
+
+import cron
+import helping.{at, complaint, iso, nexts, year}
+import math
+import time
+
+let FROM = "2027-01-01T00:00:00-05:00" // a Friday
+
+fn test_five_six_and_seven_parts() -> ! {
+  assert_eq(nexts("30 2 * * *", FROM, 2)?, ["2027-01-01 02:30", "2027-01-02 02:30"])
+  assert_eq(iso(cron.rule("15 30 2 * * *")?.next(at(FROM)?)), "2027-01-01T02:30:15-05:00")
+  assert_eq(nexts("0 0 0 1 1 * 2030", FROM, 3)?, ["2030-01-01 00:00"])
+  assert_eq(nexts("0 0 0 1 1 * 2030-2032,2150", FROM, 9)?, ["2030-01-01 00:00", "2031-01-01 00:00", "2032-01-01 00:00", "2150-01-01 00:00"])
+}
+
+fn test_names_lists_ranges_and_steps() -> ! {
+  assert_eq(nexts("0 0 1 mar,JUN *", FROM, 3)?, ["2027-03-01 00:00", "2027-06-01 00:00", "2028-03-01 00:00"])
+  assert_eq(nexts("0 9 * * mon-wed", FROM, 4)?, ["2027-01-04 09:00", "2027-01-05 09:00", "2027-01-06 09:00", "2027-01-11 09:00"])
+  assert_eq(nexts("10-30/10,45 5 * * *", FROM, 4)?, ["2027-01-01 05:10", "2027-01-01 05:20", "2027-01-01 05:30", "2027-01-01 05:45"])
+  assert_eq(nexts("50/4 5 * * *", FROM, 4)?, ["2027-01-01 05:50", "2027-01-01 05:54", "2027-01-01 05:58", "2027-01-02 05:50"])
+  assert_eq(nexts("  0\t9  *   * * ", FROM, 1)?, ["2027-01-01 09:00"])
+}
+
+fn test_the_weekdays_go_round() -> ! {
+  assert_eq(nexts("0 0 * * fri-mon", "2027-01-01T12:00:00-05:00", 4)?, ["2027-01-02 00:00", "2027-01-03 00:00", "2027-01-04 00:00", "2027-01-08 00:00"])
+  assert_eq(nexts("0 0 * * 7", FROM, 1)?, nexts("0 0 * * 0", FROM, 1)?)
+  assert_eq(nexts("0 0 * * 5-7", FROM, 3)?, ["2027-01-02 00:00", "2027-01-03 00:00", "2027-01-08 00:00"])
+}
+
+fn test_a_day_and_a_weekday() -> ! {
+  // Either of them, as cron does since 1975.
+  assert_eq(nexts("0 0 13 * fri", FROM, 3)?, ["2027-01-08 00:00", "2027-01-13 00:00", "2027-01-15 00:00"])
+  let both = cron.rule_with("0 0 13 * fri", cron.Settings(both_days: true))?
+  assert_eq(iso(both.next(at(FROM)?)), "2027-08-13T00:00:00-04:00")
+  assert_eq(nexts("0 0 13 * ?", FROM, 2)?, ["2027-01-13 00:00", "2027-02-13 00:00"])
+  assert_eq(nexts("0 0 ? * fri", FROM, 2)?, ["2027-01-08 00:00", "2027-01-15 00:00"])
+}
+
+fn test_the_last_days() -> ! {
+  assert_eq(nexts("0 0 L * *", FROM, 3)?, ["2027-01-31 00:00", "2027-02-28 00:00", "2027-03-31 00:00"])
+  assert_eq(nexts("0 0 L-3 2 *", FROM, 2)?, ["2027-02-25 00:00", "2028-02-26 00:00"])
+  assert_eq(nexts("0 0 LW * *", FROM, 5)?, ["2027-01-29 00:00", "2027-02-26 00:00", "2027-03-31 00:00", "2027-04-30 00:00", "2027-05-31 00:00"])
+  assert_eq(nexts("0 0 1,L 2 *", FROM, 2)?, ["2027-02-01 00:00", "2027-02-28 00:00"])
+}
+
+fn test_the_nearest_weekday() -> ! {
+  // The 15th of May is a Saturday, the 15th of August a Sunday.
+  assert_eq(nexts("0 0 15W 5,8 *", FROM, 2)?, ["2027-05-14 00:00", "2027-08-16 00:00"])
+
+  // Never in another month: the 1st of May is a Saturday, the 31st of October a Sunday.
+  assert_eq(nexts("0 0 1W 5 *", FROM, 1)?, ["2027-05-03 00:00"])
+  assert_eq(nexts("0 0 31W 10 *", FROM, 1)?, ["2027-10-29 00:00"])
+  assert_eq(nexts("0 0 31W 2,3 *", FROM, 1)?, ["2027-03-31 00:00"])
+}
+
+fn test_weekdays_of_the_month() -> ! {
+  assert_eq(nexts("0 0 * * fri#2", FROM, 2)?, ["2027-01-08 00:00", "2027-02-12 00:00"])
+  assert_eq(nexts("0 0 * * 5#5", FROM, 2)?, ["2027-01-29 00:00", "2027-04-30 00:00"])
+  assert_eq(nexts("0 0 * * friL", FROM, 2)?, ["2027-01-29 00:00", "2027-02-26 00:00"])
+  assert_eq(nexts("0 0 * * 0#L", FROM, 2)?, ["2027-01-31 00:00", "2027-02-28 00:00"])
+}
+
+fn test_the_names_of_whole_rules() -> ! {
+  for pair in [["@yearly", "0 0 1 1 *"], ["@annually", "0 0 1 1 *"], ["@monthly", "0 0 1 * *"], ["@weekly", "0 0 * * 0"], ["@daily", "0 0 * * *"], ["@midnight", "0 0 * * *"], ["@Hourly", "0 * * * *"]] {
+    assert_eq(nexts(pair[0], FROM, 3)?, nexts(pair[1], FROM, 3)?)
+  }
+}
+
+fn test_every_so_long() -> ! {
+  let r = cron.rule("@every 1h30m")?
+  assert_eq(iso(r.next(at(FROM)?)), "2027-01-01T01:30:00-05:00")
+  assert_eq(iso(r.previous(at(FROM)?)), "2026-12-31T22:30:00-05:00")
+  assert_eq(r.every_seconds(), 5400)
+  assert(not r.matches(at(FROM)?))
+  assert_eq(cron.rule("@every 2d1s")?.every_seconds(), 172_801)
+}
+
+fn test_the_zone() -> ! {
+  let tokyo = cron.rule("CRON_TZ=Asia/Tokyo 0 9 * * *")?
+  assert_eq(iso(tokyo.next(at(FROM)?)), "2027-01-02T09:00:00+09:00")
+  assert_eq(zone_name(tokyo), "Asia/Tokyo")
+  assert_eq(iso(cron.rule("TZ=UTC 0 9 * * *")?.next(at(FROM)?)), "2027-01-01T09:00:00Z")
+
+  // The one in the text goes before the one in the settings.
+  let utc = cron.Settings(zone: time.utc_zone())
+  assert_eq(iso(cron.rule_with("0 9 * * *", utc)?.next(at(FROM)?)), "2027-01-01T09:00:00Z")
+  assert_eq(zone_name(cron.rule_with("CRON_TZ=Asia/Tokyo 0 9 * * *", utc)?), "Asia/Tokyo")
+  assert(complaint("CRON_TZ=Mars/Olympus 0 9 * * *").contains("Mars/Olympus"))
+}
+
+fn test_a_time_without_a_zone() -> ! {
+  let rule = cron.rule("0 9 * * *")?
+  assert_eq(iso(rule.next(time.parse("2027-01-01T10:00:00+02:00")?)), "2027-01-02T09:00:00+02:00")
+}
+
+fn test_strictly_after_and_before() -> ! {
+  let rule = cron.rule("0 9 * * *")?
+  let nine = at("2027-01-01T09:00:00-05:00")?
+  assert_eq(iso(rule.next(nine)), "2027-01-02T09:00:00-05:00")
+  assert_eq(iso(rule.previous(nine)), "2026-12-31T09:00:00-05:00")
+
+  // Half a second later, nine o'clock is before.
+  let later = nine.add(time.Duration(500_000_000))
+  assert_eq(iso(rule.previous(later)), "2027-01-01T09:00:00-05:00")
+  assert(rule.matches(later), "the second that nine is in")
+  assert(not rule.matches(nine.add_seconds(1)))
+}
+
+fn test_between() -> ! {
+  let rule = cron.rule("0 */6 * * *")?
+  let from = at("2027-01-01T06:00:00-05:00")?
+  let to = at("2027-01-02T00:00:00-05:00")?
+  assert_eq(helping.texts(rule.between(from, to, 100)), ["2027-01-01 12:00", "2027-01-01 18:00", "2027-01-02 00:00"])
+  assert_eq(rule.between(from, to, 2).len(), 2)
+  assert_eq(cron.rule("0 0 0 1 1 * 2027")?.between(from, to, 9).len(), 0)
+}
+
+fn test_never() -> ! {
+  assert_eq(nexts("0 0 31 2 *", FROM, 3)?.len(), 0)
+  let past = cron.rule("0 0 0 1 1 * 2020")?
+  assert_eq(past.upcoming(at(FROM)?, 3).len(), 0)
+  assert_eq(year(past.previous(at(FROM)?)), 2020)
+  match past.previous(at("2019-06-01T00:00:00-04:00")?) {
+    some(t) -> assert(false, t.iso())
+    none -> {}
+  }
+  match cron.rule("@every 1d")?.next(time.from_unix(9_000_000_000)) {
+    some(t) -> assert(false, t.iso())
+    none -> {}
+  }
+}
+
+// A 29th of February on a Friday can be 40 years away.
+fn test_far_away() -> ! {
+  let rule = cron.rule_with("0 0 29 2 fri", cron.Settings(both_days: true))?
+  assert_eq(year(rule.next(at("2080-03-01T00:00:00-05:00")?)), 2092)
+  assert_eq(year(rule.next(at("2160-03-01T00:00:00-05:00")?)), 2188)
+}
+
+fn test_before_1970() -> ! {
+  let rule = cron.rule("30 2 * * 1")?
+  let start = time.parse("1969-07-20T20:17:40Z")?
+  assert_eq(iso(rule.next(start)), "1969-07-21T02:30:00Z")
+  assert_eq(iso(rule.previous(start)), "1969-07-14T02:30:00Z")
+  assert_eq(iso(cron.rule("0 0 29 2 *")?.previous(time.parse("1901-05-01T00:00:00Z")?)), "1896-02-29T00:00:00Z")
+}
+
+fn test_as_it_was_written() -> ! {
+  assert_eq(cron.rule("CRON_TZ=UTC 0 9 * * MON")?.to_text(), "CRON_TZ=UTC 0 9 * * MON")
+}
+
+private fn zone_name(rule: cron.Rule) -> String {
+  match rule.zone() {
+    some(z) -> z.name
+    none -> ""
+  }
+}
+
+// ================================================================ what is refused
+
+fn test_what_is_wrong_is_said() {
+  assert_eq(complaint("60 * * * *"), "cron: the minute \"60\" isn't 0 to 59")
+  assert_eq(complaint("0 0 * foo *"), "cron: the month \"foo\" isn't 1 to 12, or JAN to DEC")
+  assert_eq(complaint("0 0 * * 8"), "cron: the weekday \"8\" isn't 0 to 7, or SUN to SAT")
+  assert_eq(complaint("0 17-9 * * *"), "cron: the hour \"17-9\" goes backwards. For the rest and the start, write two: 17-23,0-9")
+  assert_eq(complaint("*/0 * * * *"), "cron: the minute \"*/0\" has a step that isn't from 1 to 59")
+  assert_eq(complaint("1,,2 * * * *"), "cron: the minute \"\" is empty")
+  assert(complaint("* * * *").contains("has 4"))
+  assert(complaint("").contains("has 0"))
+  assert(complaint("* * * * * * * *").contains("has 8"))
+  assert(complaint("@fortnightly").contains("isn't a name of a rule"))
+  assert(complaint("@reboot").contains("at_start"))
+}
+
+fn test_more_that_is_refused() {
+  assert_eq(complaint("0 0 L * *"), "")
+  for text in ["? * * * *", "+5 * * * *", "-5 * * * *", "5- * * * *", "1-2-3 * * * *", "1/2/3 * * * *", "123456789 * * * *", "0 0 0 * *", "0 0 32W * *", "0 0 W * *", "0 0 L-31 * *", "0 0 L-0 * *", "0 0 L- * *", "0 0 * * 5#6", "0 0 * * 5#0", "0 0 * * #1", "0 0 * * L", "0 0 * * 9L", "0 0 * L *", "0 0 * 1 * 1969", "0 0 0 1 1 * 2200", "*/60 * * * *", "é * * * *", "@every", "@every 5", "@every m", "@every 5x", "@every 0s", "@every 999999999s", "@every -5m", "CRON_TZ=UTC", "CRON_TZ= * * * * *", "0 0 1 1 * 2030"] {
+    assert(complaint(text) != "", "\"{text}\" was taken")
+  }
+}
+
+fn test_a_long_text_is_refused_and_not_repeated() {
+  assert_eq(complaint("*,".repeat(600)), "cron: a rule of 1200 letters")
+  let name = "a{"é".repeat(100)}"
+  let said = complaint("{name} * * * *")
+  assert(said.contains("...") and said.len() < 200, said)
+}
+
+// Any text gives a rule or an error, and soon.
+fn test_random_texts() {
+  let parts = ["*", "/", "-", ",", "#", "?", " ", "L", "W", "0", "1", "5", "9", "31", "59", "mon", "jan", "@", "every", "é", "2030", "\n"]
+  let start = time.from_unix(1_800_000_000)
+  for i in 0..3000 {
+    var text = ""
+    for k in 0..math.random_int(1, 25) {
+      text = "{text}{parts[math.random_int(0, parts.len() - 1)]}{k % 4 == 0 ? " " : ""}"
+    }
+    match cron.rule(text) {
+      ok(r) -> {
+        for t in r.upcoming(start, 3) {
+          assert(t.after(start))
+        }
+        assert(r.describe() != "")
+      }
+      err(e) -> assert(e.message.starts_with("cron: "), e.message)
+    }
+  }
+}

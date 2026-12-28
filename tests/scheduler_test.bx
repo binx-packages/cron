@@ -1,0 +1,331 @@
+// The scheduler, with rules of every second.
+
+import command
+import cron
+import helping.{iso}
+import os
+import shared
+import time
+
+private fn quiet(run: cron.Run) -> ! {
+}
+
+// Collects what is told: as texts "job what".
+private type Heard {
+  all: shared.Table[Int, String]
+  count: shared.Number
+
+  fn hear(self, e: cron.Event) {
+    let what = match e.what {
+      Began -> "began"
+      Done -> "done"
+      Failed(message) -> "failed {message}"
+      Crashed(message) -> "crashed {message}"
+      Stopped(reason) -> "stopped {reason}"
+      Overlapped -> "overlapped"
+      Missed(runs) -> "missed {runs}"
+    }
+    self.all.put(self.count.add(1), "{e.job} {what}")
+  }
+
+  fn list(self) -> List[String] {
+    var out: List[String] = []
+    for i in 1..self.count.get() + 1 {
+      out.push(self.all.get(i) ?? "")
+    }
+    out
+  }
+
+  fn times(self, what: String) -> Int {
+    var n = 0
+    for one in self.list() {
+      if one.starts_with(what) {
+        n++
+      }
+    }
+    n
+  }
+}
+
+private fn heard() -> Heard {
+  Heard(shared.table(), shared.number(0))
+}
+
+private fn options(h: Heard) -> cron.Options {
+  cron.Options(tell: fn(e) => h.hear(e))
+}
+
+private fn sleeper(ms: Int) -> fn(cron.Run) -> ! {
+  fn(run: cron.Run) -> ! {
+    time.sleep(ms)
+  }
+}
+
+private fn wait_for(h: Heard, what: String, count: Int) {
+  let end = time.now_ms() + 20_000
+  while h.times(what) < count {
+    assert(time.now_ms() < end, "never {count} times {what}: {h.list().join(", ")}")
+    time.sleep(10)
+  }
+}
+
+fn test_it_runs_in_time() -> ! {
+  let runs: Channel[cron.Run] = channel(100)
+  let begun: Channel[Int] = channel(100)
+  let s = cron.start([
+    cron.job("tick", "* * * * * *", fn(run: cron.Run) -> ! {
+      begun.send(time.now().unix_ms())
+      runs.send(run)
+    })?
+  ])?
+  for i in 0..2 {
+    match runs.receive_within(20_000) {
+      Message(run) -> {
+        assert_eq(run.job, "tick")
+        assert((begun.receive() ?? 0) >= run.at.unix_ms(), "too early")
+        assert_eq(run.at.nanosecond(), 0)
+      }
+      _ -> assert(false, "no run")
+    }
+  }
+  s.stop(1000)
+}
+
+fn test_what_went_wrong_is_told() -> ! {
+  let h = heard()
+  var slow = cron.job("slow", "0 0 1 1 *", sleeper(60_000))?
+  slow.limit = 50
+  let s = cron.start_with([
+    cron.job("bad", "0 0 1 1 *", fn(run: cron.Run) -> ! { return Invalid("no disk") })?,
+    cron.job("worse", "0 0 1 1 *", fn(run: cron.Run) -> ! { panic("no roof") })?,
+    slow
+  ], options(h))?
+  for name in ["bad", "worse", "slow"] {
+    s.run_now(name)
+  }
+  wait_for(h, "slow stopped it took more than 50 ms, its limit", 1)
+  wait_for(h, "bad failed no disk", 1)
+  wait_for(h, "worse crashed no roof", 1)
+  for j in s.jobs() {
+    assert_eq("{j.runs} {j.problems} {j.going}", "1 1 0")
+  }
+  s.stop(1000)
+}
+
+// ================================================================ the run before is still going
+
+private fn twice(busy: cron.Busy) -> Heard! {
+  let h = heard()
+  var j = cron.job("j", "0 0 1 1 *", sleeper(200))?
+  j.busy = busy
+  let s = cron.start_with([j], options(h))?
+  s.run_now("j")
+  s.run_now("j")
+  match busy {
+    Wait -> assert_eq(s.jobs()[0].waiting, 1)
+    Together -> assert_eq(s.jobs()[0].going, 2)
+    _ -> {}
+  }
+  wait_for(h, "j done", busy == cron.Wait or busy == cron.Together ? 2 : 1)
+  s.stop(5000)
+  h
+}
+
+fn test_busy() -> ! {
+  assert_eq(twice(cron.LeaveOut)?.list(), ["j began", "j overlapped", "j done"])
+  assert_eq(twice(cron.Wait)?.list(), ["j began", "j done", "j began", "j done"])
+  assert_eq(twice(cron.Together)?.list(), ["j began", "j began", "j done", "j done"])
+  let other = twice(cron.StopOther)?
+  assert_eq(other.times("j stopped the next run began"), 1)
+  assert_eq(other.times("j began"), 2)
+}
+
+fn test_not_everything_can_wait() -> ! {
+  let h = heard()
+  var j = cron.job("j", "* * * * * *", sleeper(60_000))?
+  j.busy = cron.Wait
+  j.lost = cron.Each
+  j.last = time.now().add_seconds(-5000)
+  let s = cron.start_with([j], options(h))?
+  wait_for(h, "j began", 1)
+  for i in 0..3 {
+    s.run_now("j")
+  }
+  assert_eq(s.jobs()[0].waiting, 1000)
+  assert_eq(s.stop(0), ["j"])
+  assert(h.times("j overlapped") > 0)
+}
+
+// ================================================================ lost runs
+
+fn test_lost_runs() -> ! {
+  let h = heard()
+  let got: Channel[cron.Run] = channel(10)
+  let keep = fn(run: cron.Run) -> ! { got.send(run) }
+
+  let now = time.now()
+  var once = cron.job("once", "@every 1h", keep)?
+  once.last = now.add_seconds(-3 * 3600 - 600)
+  var never = cron.job("never", "@every 1h", quiet)?
+  never.last = once.last
+  never.lost = cron.Forget
+  let s = cron.start_with([once, never], options(h))?
+  match got.receive_within(20_000) {
+    Message(run) -> {
+      assert_eq(run.lost, 2)
+      assert_eq(now.unix() - run.at.unix(), 600)
+    }
+    _ -> assert(false, "no run")
+  }
+  wait_for(h, "never missed 3", 1)
+  s.stop(1000)
+}
+
+fn test_at_the_start() -> ! {
+  let h = heard()
+  var j = cron.job("j", "0 0 1 1 *", quiet)?
+  j.at_start = true
+  let s = cron.start_with([j], options(h))?
+  wait_for(h, "j done", 1)
+  assert_eq((s.jobs()[0].last ?? time.now().add(time.Duration(1))).nanosecond(), 0)
+  s.stop(1000)
+}
+
+// ================================================================ changes
+
+fn test_jobs_come_and_go() -> ! {
+  let s = cron.start_with([], cron.Options(zone: helping.montreal()?))?
+  s.add(cron.job("report", "30 2 * * *", quiet)?)
+  let j = s.jobs()[0]
+  assert_eq(j.name, "report")
+  assert_eq(j.rule.to_text(), "30 2 * * *")
+  assert_eq(iso(j.next).slice(11, 19), "02:30:00")
+  assert_eq(iso(j.last), "never")
+
+  s.pause("report")
+  assert(s.jobs()[0].paused)
+  s.resume("report")
+  assert(not s.jobs()[0].paused)
+
+  for name in ["report", ""] {
+    match s.add(cron.job(name, "@daily", quiet)?) {
+      ok -> assert(false, "taken")
+      err(e) -> assert(e.message.starts_with("cron: "))
+    }
+  }
+  s.remove("report")
+  for i in 0..4 {
+    match i == 0 ? s.remove("report") : i == 1 ? s.pause("report") : i == 2 ? s.resume("report") : s.run_now("report") {
+      ok -> assert(false, "found")
+      err(e) -> assert_eq(e.message, "cron: there is no job \"report\"")
+    }
+  }
+  s.stop(0)
+}
+
+fn test_a_paused_job_doesnt_run() -> ! {
+  let h = heard()
+  let s = cron.start_with([cron.job("j", "* * * * * *", quiet)?, cron.job("k", "* * * * * *", quiet)?], options(h))?
+  s.pause("j")
+  let before = h.times("j began")
+  wait_for(h, "k began", 3)
+  assert(h.times("j began") <= before + 1)
+  assert_eq(h.times("j missed"), 0)
+  s.stop(1000)
+}
+
+// Its last run ends when nobody knows the job any more.
+fn test_a_removed_job_ends_its_run() -> ! {
+  let h = heard()
+  let s = cron.start_with([cron.job("j", "@daily", sleeper(100))?], options(h))?
+  s.run_now("j")
+  s.remove("j")
+  wait_for(h, "j done", 1)
+  s.stop(1000)
+}
+
+// ================================================================ the end
+
+fn test_a_clean_stop() -> ! {
+  let h = heard()
+  let s = cron.start_with([cron.job("short", "@daily", sleeper(100))?, cron.job("long", "@daily", sleeper(60_000))?], options(h))?
+  s.run_now("long")
+  s.run_now("short")
+  assert_eq(s.stop(1000), ["long"])
+
+  // Everything was told by then.
+  assert_eq(h.times("short done"), 1)
+  assert_eq(h.times("long stopped the scheduler stopped"), 1)
+
+  // From here it does nothing.
+  match s.run_now("short") {
+    ok -> assert(false, "found")
+    err(_) -> {}
+  }
+  assert_eq(s.jobs().len(), 0)
+  assert_eq(s.stop(0).len(), 0)
+  match s.add(cron.job("new", "@daily", quiet)?) {
+    ok -> assert(false, "taken")
+    err(_) -> {}
+  }
+}
+
+fn test_nothing_begins_while_it_stops() -> ! {
+  let h = heard()
+  let s = cron.start_with([cron.job("j", "* * * * * *", sleeper(1500))?, cron.job("k", "@daily", quiet)?], options(h))?
+  s.run_now("j")
+  let _ = spawn s.stop(20_000)
+  time.sleep(50)
+  s.run_now("k")
+  wait_for(h, "j done", 1)
+  assert_eq(h.times("k began"), 0)
+}
+
+fn test_a_signal_stops_it() -> ! {
+  let s = cron.start([cron.job("long", "@daily", sleeper(60_000))?])
+  s.run_now("long")
+  let ended: Channel[List[String]] = channel(1)
+  spawn until_stopped(s, ended)
+
+  // It listens after a moment; a second signal would end the tests.
+  time.sleep(300)
+  let _ = command.new("kill").args(["-TERM", "{os.pid()}"]).run()?
+  assert_eq(ended.receive() ?? [], ["long"])
+}
+
+private fn until_stopped(s: cron.Scheduler, ended: Channel[List[String]]) {
+  ended.send(s.run_until_stopped(100))
+}
+
+// Without `tell`, problems go to the error output; and a `tell` that crashes
+// doesn't silence the rest.
+fn test_telling() -> ! {
+  let s = cron.start([cron.job("bad", "@daily", fn(run: cron.Run) -> ! { return Invalid("this line is part of a test") })?])
+  s.run_now("bad")
+  s.stop(1000)
+
+  let count = shared.number(0)
+  let t = cron.start_with([cron.job("j", "@daily", quiet)?], cron.Options(tell: fn(e) {
+    let _ = count.add(1)
+    panic("a crash in a test")
+  }))?
+  t.run_now("j")
+  t.stop(1000)
+  assert_eq(count.get(), 2)
+}
+
+fn test_events_as_text() -> ! {
+  let at = helping.at("2027-01-04T02:30:00-05:00")?
+  let all: List[cron.What] = [cron.Began, cron.Done, cron.Failed("no disk"), cron.Crashed("oh"), cron.Stopped("late"), cron.Overlapped, cron.Missed(1), cron.Missed(3)]
+  var out: List[String] = []
+  var problems = 0
+  for what in all {
+    let e = cron.Event("save", at, what, 12)
+    out.push(e.to_text().replace("save of 2027-01-04T02:30:00-05:00 ", ""))
+    if e.is_problem() {
+      problems++
+    }
+  }
+  assert_eq(out, ["began", "took 12 ms", "failed: no disk", "crashed: oh", "was stopped: late", "was left out: the run before is still going", "was missed", "was missed, and 2 more"])
+  assert_eq(problems, 6)
+}

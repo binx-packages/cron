@@ -1,0 +1,89 @@
+/*
+  10,000 rules with the moments that Go's robfig/cron and Rust's croner give
+  (tools/).
+*/
+
+import cron
+import fs
+import json
+import time
+
+private type Case {
+  rule: String
+  zone: String
+  both: Bool = false
+  from: Int
+  next: List[Int]
+  previous: List[Int] = []
+}
+
+private fn same(a: List[Int], b: List[Int]) -> Bool {
+  json.encode(a) == json.encode(b)
+}
+
+// Whether the clocks change in the days around the moments of a case.
+private fn near_a_change(c: Case, zone: time.Zone) -> Bool {
+  var low = c.from
+  var high = c.from
+  for t in c.next {
+    high = t > high ? t : high
+  }
+  for t in c.previous {
+    low = t < low ? t : low
+  }
+  var at = low - 172_800
+  while at < high + 172_800 {
+    if zone.offset_at(at) != zone.offset_at(low - 172_800) {
+      return true
+    }
+    at += 43_200
+  }
+  false
+}
+
+// The cases that differ.
+private fn differing(file: String) -> List[Case]! {
+  var out: List[Case] = []
+  var n = 0
+  for line in fs.read("tests/data/{file}")?.trim().split("\n") {
+    let c: Case = json.decode(line)
+    let rule = cron.rule_with(c.rule, cron.Settings(zone: time.zone(c.zone)?, both_days: c.both))
+    let from = time.from_unix(c.from)
+
+    var next: List[Int] = []
+    for t in rule.upcoming(from, c.next.len()) {
+      next.push(t.unix())
+    }
+    var previous: List[Int] = []
+    var at = from
+    for i in 0..c.previous.len() {
+      at = rule.previous(at) ?? from
+      previous.push(at.unix())
+    }
+    if not same(next, c.next) or not same(previous, c.previous) {
+      out.push(c)
+    }
+    n++
+  }
+  assert(n >= 4000)
+  out
+}
+
+fn test_go_says_the_same() -> ! {
+  for c in differing("go.jsonl") {
+    assert(false, "{c.rule} in {c.zone} from {c.from}")
+  }
+}
+
+/*
+  Where the clocks change, croner isn't sure of itself: "21 1 * * *" gets a
+  second run at 03:00, and moments that lie before the one it was asked from.
+  tests/clocks_test.bx has another judge for those.
+*/
+fn test_rust_says_the_same() -> ! {
+  let odd = differing("rust.jsonl")
+  for c in odd {
+    assert(near_a_change(c, time.zone(c.zone)), "{c.rule} in {c.zone} from {c.from}")
+  }
+  assert(odd.len() < 60, "{odd.len()} differ")
+}

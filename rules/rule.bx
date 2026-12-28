@@ -1,0 +1,247 @@
+/*
+  rules/rule.bx: a rule on the clocks of a place. An inner part of the cron
+  package: use `import cron`.
+
+  rules/calendar.bx says when a clock on the wall shows a time of the rule. Here
+  that becomes a moment, or two when the clocks went back, or none when they
+  went over it.
+*/
+
+import rules.calendar.{DAY, NEVER}
+import rules.reading
+import rules.settings.{Settings}
+import rules.words
+import time
+
+// As far as the numbers of `time` go.
+let LAST_SECOND = 9_000_000_000
+let SECOND = 1_000_000_000
+
+// When something happens, as cron writes it. `cron.rule` reads one.
+type Rule {
+  private text: String
+  private read: reading.Read
+  private settings: Settings
+
+  // ================================================================ moments
+
+  // The first moment after `at`, in the zone of the rule. `none`: never again.
+  fn next(self, at: time.Time) -> time.Time? {
+    let here = self.here(at)
+    let now = second_of(here)
+    if self.read.every > 0 {
+      return moment(now + self.read.every, here)
+    }
+    moment(self.search(now, here, true), here)
+  }
+
+  // The last moment before `at`. `none`: never before.
+  fn previous(self, at: time.Time) -> time.Time? {
+    let here = self.here(at)
+
+    // The second that `at` is in has begun, unless it's its very start.
+    let now = second_of(here) + (here.ns > second_of(here) * SECOND ? 1 : 0)
+    if self.read.every > 0 {
+      return moment(now - self.read.every, here)
+    }
+    moment(self.search(now, here, false), here)
+  }
+
+  // Whether it happens in the second of `at`. `@every` has no moments of its
+  // own: false.
+  fn matches(self, at: time.Time) -> Bool {
+    let here = self.here(at)
+    let now = second_of(here)
+    self.read.every == 0 and self.search(now - 1, here, true) == now
+  }
+
+  // The next `count` moments after `at`, or fewer when it ends.
+  fn upcoming(self, at: time.Time, count: Int) -> List[time.Time] {
+    var out: List[time.Time] = []
+    var from = at
+    while out.len() < count {
+      match self.next(from) {
+        some(t) -> {
+          out.push(t)
+          from = t
+        }
+        none -> return out
+      }
+    }
+    out
+  }
+
+  // The moments after `from`, up to `to`, and at most `most` of them.
+  fn between(self, from: time.Time, to: time.Time, most: Int) -> List[time.Time] {
+    var out: List[time.Time] = []
+    var at = from
+    while out.len() < most {
+      match self.next(at) {
+        some(t) -> {
+          if t.after(to) {
+            return out
+          }
+          out.push(t)
+          at = t
+        }
+        none -> return out
+      }
+    }
+    out
+  }
+
+  // ================================================================ in words
+
+  // The rule in English: "At 02:30, from Monday to Friday".
+  fn describe(self) -> String {
+    words.describe(self.read)
+  }
+
+  // As it was written.
+  fn to_text(self) -> String {
+    self.text
+  }
+
+  // The seconds between two moments of an `@every` rule; 0 for any other.
+  fn every_seconds(self) -> Int {
+    self.read.every
+  }
+
+  // Whose clocks it's about; none: those of the time that is asked about.
+  fn zone(self) -> time.Zone? {
+    self.settings.zone
+  }
+
+  // ================================================================ inside
+
+  private fn here(self, at: time.Time) -> time.Time {
+    match self.settings.zone {
+      some(z) -> at.in_zone(z)
+      none -> at
+    }
+  }
+
+  // The first moment after `now`, or the last one before it, in Unix seconds.
+  private fn search(self, now: Int, here: time.Time, ahead: Bool) -> Int {
+    let numbers = self.read.numbers
+
+    // What the clocks showed already, or show again, close to a change.
+    let near = self.is_wild() ? self.repeated(now, here, ahead) : NEVER
+
+    var local = now + (now == second_of(here) ? here.offset : offset_at(here, now))
+    while true {
+      local = ahead ? calendar.next(numbers, local + 1) : calendar.previous(numbers, local - 1)
+      if local == NEVER {
+        return near
+      }
+      let two = self.moments_of(local, here)
+      for i in 0..2 {
+        let at = ahead ? two[i] : two[1 - i]
+        if at != NEVER and (ahead ? at > now : at < now) {
+          return near == NEVER or (ahead ? at < near : at > near) ? at : near
+        }
+      }
+    }
+  }
+
+  // Whether both times that the clocks show the same count.
+  private fn is_wild(self) -> Bool {
+    self.read.wild or self.settings.repeated == settings.Twice
+  }
+
+  // When the clocks go back within a day of `now`, the other time that they
+  // show the same: a time of the rule there may come first.
+  private fn repeated(self, now: Int, here: time.Time, ahead: Bool) -> Int {
+    let from = ahead ? now : now - DAY
+    let before = offset_at(here, from)
+    let after = offset_at(here, from + DAY)
+    if after >= before {
+      return NEVER
+    }
+    let change = change_in(here, from, from + DAY)
+    if ahead {
+      // They show from `change + after` on again.
+      let local = calendar.next(self.read.numbers, change + after)
+      return local < change + before and local != NEVER and local - after > now ? local - after : NEVER
+    }
+    let local = calendar.previous(self.read.numbers, change + before - 1)
+    local >= change + after and local - before < now ? local - before : NEVER
+  }
+
+  // The moments when the clocks show `local`: one, two or none.
+  private fn moments_of(self, local: Int, here: time.Time) -> List[Int] {
+    let guess = local - here.offset
+    let before = offset_at(here, guess - DAY)
+    let after = offset_at(here, guess + DAY)
+    if before == after {
+      return [local - before, NEVER]
+    }
+    let change = change_in(here, guess - DAY, guess + DAY)
+    if local < change + (before < after ? before : after) {
+      return [local - before, NEVER]
+    }
+    if local >= change + (before < after ? after : before) {
+      return [local - after, NEVER]
+    }
+
+    // The clocks went over it, or show it twice.
+    if before < after {
+      return [self.read.wild or self.settings.skipped == settings.LeftOut ? NEVER : change, NEVER]
+    }
+    [local - before, self.is_wild() ? local - after : NEVER]
+  }
+}
+
+// ================================================================ clocks
+
+// The Unix second that a moment is in.
+private fn second_of(t: time.Time) -> Int {
+  time.floor_div(t.ns, SECOND)
+}
+
+private fn offset_at(here: time.Time, at: Int) -> Int {
+  match here.zone {
+    some(z) -> z.offset_at(at)
+    none -> here.offset
+  }
+}
+
+// The first second with the clocks changed, somewhere from `from` to `to`.
+private fn change_in(here: time.Time, from: Int, to: Int) -> Int {
+  let before = offset_at(here, from)
+  var low = from
+  var high = to
+  while high - low > 1 {
+    let middle = (low + high) / 2
+    if offset_at(here, middle) == before {
+      low = middle
+    } else {
+      high = middle
+    }
+  }
+  high
+}
+
+private fn moment(at: Int, here: time.Time) -> time.Time? {
+  if at == NEVER or at > LAST_SECOND or at < 0 - LAST_SECOND {
+    return none
+  }
+  time.moment(at * SECOND, here)
+}
+
+// ================================================================ reading
+
+// A rule from its text. "CRON_TZ=America/Montreal 0 9 * * *" says its zone,
+// which goes before the one of the settings.
+fn rule(text: String, given: Settings) -> Rule! {
+  var settings = given
+  var rest = text.trim()
+  for word in ["CRON_TZ=", "TZ="] {
+    if rest.starts_with(word) {
+      let end = rest.find(" ") ?? rest.len()
+      settings.zone = time.zone(rest.slice(word.len(), end))
+      rest = rest.slice(end, rest.len())
+    }
+  }
+  Rule(text, reading.read(rest, settings.both_days), settings)
+}

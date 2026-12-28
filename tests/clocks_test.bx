@@ -1,0 +1,164 @@
+/*
+  The nights when the clocks change, in Montreal and elsewhere. In Montreal, in
+  2027: on the 14th of March 02:00 becomes 03:00, and on the 7th of November
+  02:00 becomes 01:00.
+*/
+
+import cron
+import helping.{at, iso, nexts}
+import math
+import time
+
+let MARCH = "2027-03-13T12:00:00-05:00"
+let NOVEMBER = "2027-11-06T12:00:00-04:00"
+
+private fn isos(all: List[time.Time]) -> List[String] {
+  var out: List[String] = []
+  for t in all {
+    out.push(t.iso())
+  }
+  out
+}
+
+// ================================================================ forwards
+
+fn test_half_past_two_on_the_night_without_it() -> ! {
+  let rule = cron.rule("30 2 * * *")?
+  assert_eq(isos(rule.upcoming(at(MARCH)?, 3)), ["2027-03-14T03:00:00-04:00", "2027-03-15T02:30:00-04:00", "2027-03-16T02:30:00-04:00"])
+  assert(rule.matches(at("2027-03-14T03:00:00-04:00")?))
+  assert(not rule.matches(at("2027-03-14T03:30:00-04:00")?))
+  assert(not rule.matches(at("2027-03-15T03:00:00-04:00")?))
+  assert_eq(iso(rule.previous(at("2027-03-14T12:00:00-04:00")?)), "2027-03-14T03:00:00-04:00")
+}
+
+fn test_it_can_be_left_out() -> ! {
+  let rule = cron.rule_with("30 2 * * *", cron.Settings(skipped: cron.LeftOut))?
+  assert_eq(iso(rule.next(at(MARCH)?)), "2027-03-15T02:30:00-04:00")
+  assert_eq(iso(rule.previous(at("2027-03-14T12:00:00-04:00")?)), "2027-03-13T02:30:00-05:00")
+}
+
+// Several times in that hour are one run, not three.
+fn test_several_skipped_times_are_one() -> ! {
+  assert_eq(nexts("0,20,40 2,3 * * *", MARCH, 4)?, ["2027-03-14 03:00", "2027-03-14 03:20", "2027-03-14 03:40", "2027-03-15 02:00"])
+}
+
+fn test_a_rule_of_how_often_goes_on() -> ! {
+  assert_eq(isos(cron.rule("*/30 * * * *")?.upcoming(at("2027-03-14T01:10:00-05:00")?, 3)), ["2027-03-14T01:30:00-05:00", "2027-03-14T03:00:00-04:00", "2027-03-14T03:30:00-04:00"])
+
+  // Its hours don't have 03:00, so the night has none of its moments.
+  assert_eq(nexts("*/30 2 * * *", MARCH, 1)?, ["2027-03-15 02:00"])
+}
+
+// ================================================================ back
+
+fn test_half_past_one_on_the_night_with_two() -> ! {
+  let rule = cron.rule("30 1 * * *")?
+  assert_eq(isos(rule.upcoming(at(NOVEMBER)?, 2)), ["2027-11-07T01:30:00-04:00", "2027-11-08T01:30:00-05:00"])
+  assert_eq(iso(rule.previous(at("2027-11-07T12:00:00-05:00")?)), "2027-11-07T01:30:00-04:00")
+  assert(not rule.matches(at("2027-11-07T01:30:00-05:00")?))
+
+  // Asked between the two.
+  assert_eq(iso(rule.next(at("2027-11-07T01:10:00-05:00")?)), "2027-11-08T01:30:00-05:00")
+}
+
+fn test_both_can_count() -> ! {
+  let rule = cron.rule_with("30 1 * * *", cron.Settings(repeated: cron.Twice))?
+  assert_eq(isos(rule.upcoming(at(NOVEMBER)?, 3)), ["2027-11-07T01:30:00-04:00", "2027-11-07T01:30:00-05:00", "2027-11-08T01:30:00-05:00"])
+  assert_eq(iso(rule.previous(at("2027-11-07T12:00:00-05:00")?)), "2027-11-07T01:30:00-05:00")
+}
+
+fn test_how_often_goes_on_through_both_hours() -> ! {
+  let rule = cron.rule("*/30 * * * *")?
+  assert_eq(isos(rule.upcoming(at("2027-11-07T00:50:00-04:00")?, 5)), ["2027-11-07T01:00:00-04:00", "2027-11-07T01:30:00-04:00", "2027-11-07T01:00:00-05:00", "2027-11-07T01:30:00-05:00", "2027-11-07T02:00:00-05:00"])
+}
+
+// `@every` counts seconds, whatever the clocks show.
+fn test_every_doesnt_look_at_clocks() -> ! {
+  assert_eq(iso(cron.rule("@every 1d")?.next(at(MARCH)?)), "2027-03-14T13:00:00-04:00")
+}
+
+// ================================================================ the slow way
+
+/*
+  The same answers, found by looking at every minute of some days: a minute
+  counts when the clocks show a time of the rule, which a rule in UTC says, where
+  nothing ever changes.
+*/
+private fn slowly(rule: cron.Rule, wild: Bool, from: time.Time, minutes: Int) -> List[Int] {
+  var out: List[Int] = []
+  var shown = 0 // how far the clocks have come: the first of two counts
+  var before = from.offset
+  for i in 0..minutes {
+    let t = from.add_seconds(i * 60)
+    let wall = time.from_unix(t.unix() + t.offset)
+    var yes = rule.matches(wall)
+    if not wild {
+      // The time was there before.
+      yes = yes and wall.unix() > shown
+      if t.offset > before {
+        for m in 1..(t.offset - before) / 60 + 1 {
+          yes = yes or rule.matches(wall.add_seconds(-60 * m))
+        }
+      }
+    }
+    if yes {
+      out.push(t.unix())
+    }
+    before = t.offset
+    shown = wall.unix() > shown ? wall.unix() : shown
+  }
+  out
+}
+
+private fn some_of(size: Int) -> String {
+  var out: List[String] = []
+  for i in 0..math.random_int(1, 5) {
+    out.push("{math.random_int(0, size - 1)}")
+  }
+  out.join(",")
+}
+
+fn test_the_slow_way_agrees() -> ! {
+  // Paris changes at 02:00 and 03:00, Lord Howe Island by half an hour, and
+  // the clocks of Beirut and Havana at midnight.
+  let nights = [
+    ["America/Montreal", "2027-03-13T12:00:00Z"],
+    ["America/Montreal", "2027-11-06T12:00:00Z"],
+    ["America/St_Johns", "2027-03-13T12:00:00Z"],
+    ["America/St_Johns", "2027-11-06T12:00:00Z"],
+    ["Europe/Paris", "2027-03-27T12:00:00Z"],
+    ["Europe/Paris", "2027-10-30T12:00:00Z"],
+    ["Australia/Lord_Howe", "2027-04-03T00:00:00Z"],
+    ["Australia/Lord_Howe", "2027-10-02T00:00:00Z"],
+    ["Asia/Beirut", "2027-03-27T06:00:00Z"],
+    ["Asia/Beirut", "2027-10-30T06:00:00Z"],
+    ["America/Havana", "2027-03-13T12:00:00Z"],
+    ["America/Havana", "2027-11-06T12:00:00Z"],
+    ["Asia/Tokyo", "2027-11-06T12:00:00Z"]
+  ]
+  for night in nights {
+    let from = time.parse(night[1])?.in_zone(time.zone(night[0])?)
+    for i in 0..40 {
+      let wild = i % 2 == 0
+      let text = wild ? "*/{math.random_int(7, 50)} {some_of(4)} * * *" : "{some_of(60)} {some_of(5)},23 * * *"
+      let rule = cron.rule(text)
+      let slow = slowly(rule, wild, from, 2160)
+
+      var fast: List[Int] = []
+      for t in rule.between(from, from.add_seconds(2159 * 60), 1000) {
+        fast.push(t.unix())
+      }
+      assert_eq(fast, slow)
+
+      // Backwards they're the same ones.
+      var back: List[Int] = []
+      var t = from.add_seconds(2160 * 60)
+      while back.len() < slow.len() {
+        t = rule.previous(t) ?? from.add_days(-1)
+        back.push(t.unix())
+      }
+      back.reverse()
+      assert_eq(back, slow)
+    }
+  }
+}

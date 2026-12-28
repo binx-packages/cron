@@ -1,0 +1,60 @@
+// Rules in English.
+
+import cron
+
+fn test_words() -> ! {
+  let all = [
+    ["* * * * *", "Every minute"],
+    ["*/5 * * * *", "Every 5 minutes"],
+    ["*/40 * * * *", "At 0 and 40 minutes past every hour"],
+    ["0 * * * *", "Every hour, on the hour"],
+    ["1 * * * *", "At 1 minute past every hour"],
+    ["0 */2 * * *", "Every 2 hours, on the hour"],
+    ["30 */2 * * *", "Every 2 hours, at 30 minutes past"],
+    ["*/10 9-17 * * 1-5", "Every 10 minutes, from 09:00 to 17:59, from Monday to Friday"],
+    ["5,35 9-17 * * *", "At 5 and 35 minutes past the hour, from 09:00 to 17:59"],
+    ["0 9-17 * * mon-fri", "On the hour, from 09:00 to 17:00, from Monday to Friday"],
+    ["0 0-3,5-9 * * *", "On the hour, at 00:00, 01:00, 02:00, 03:00, 05:00, 06:00, 07:00, 08:00 and 09:00"],
+    ["30 2 * * *", "At 02:30"],
+    ["0 9,17 * * *", "At 09:00 and 17:00"],
+    ["15 30 2 * * *", "At 02:30:15"],
+    ["10-20 8 * * *", "Every minute from 10 to 20 past the hour, from 08:00 to 08:59"],
+    ["* */3 * * *", "Every minute, in every 3rd hour from 00:00"],
+    ["* 8,20 * * *", "Every minute, from 08:00 to 08:59 and 20:00 to 20:59"],
+    ["* * * * * *", "Every second"],
+    ["*/10 * * * * *", "Every 10 seconds"],
+    ["*/10 */5 * * * *", "Every 10 seconds, every 5 minutes"],
+    ["0-30 5 * * * *", "Every second from 0 to 30, at 5 minutes past every hour"],
+    ["5,10 0 9-12 * * *", "At 5 and 10 seconds past the minute, on the hour, from 09:00 to 12:00"],
+    ["0 0 1 * *", "At 00:00, on the 1st of the month"],
+    ["0 0 2,3,11,22 * *", "At 00:00, on the 2nd, the 3rd, the 11th and the 22nd of the month"],
+    ["0 0 1-7 * *", "At 00:00, from the 1st to the 7th of the month"],
+    ["0 0 */2 * *", "At 00:00, every 2 days from the 1st of the month"],
+    ["0 0 l * *", "At 00:00, on the last day of the month"],
+    ["0 0 l-3,lw * *", "At 00:00, on the last working day and the 3rd day before the last of the month"],
+    ["0 0 15w * *", "At 00:00, on the working day nearest to the 15th of the month"],
+    ["0 0 13 * fri", "At 00:00, on the 13th of the month or on Friday"],
+    ["0 0 ? * fri#2", "At 00:00, on the second Friday of the month"],
+    ["0 0 * * 5l,mon", "At 00:00, on Monday and the last Friday of the month"],
+    ["0 0 * * 0,6", "At 00:00, on Saturday and Sunday"],
+    ["0 0 * * mon,wed,fri", "At 00:00, on Monday, Wednesday and Friday"],
+    ["0 0 * * fri-mon", "At 00:00, from Friday to Monday"],
+    ["0 0 */1,5 * *", "At 00:00"],
+    ["0 0 * jan,jul *", "At 00:00, in January and July"],
+    ["0 0 * jun-aug *", "At 00:00, from June to August"],
+    ["0 0 * */3 *", "At 00:00, in January, April, July and October"],
+    ["0 0 0 1 1 * 2030", "At 00:00, on the 1st of the month, in January, in 2030"],
+    ["0 0 0 1 1 * 2027-2030", "At 00:00, on the 1st of the month, in January, from 2027 to 2030"],
+    ["0 0 0 1 1 * 2028-2199/4", "At 00:00, on the 1st of the month, in January, every 4 years from 2028 to 2196"],
+    ["@every 90s", "Every 1 minute and 30 seconds"],
+    ["@every 1h", "Every hour"],
+    ["@every 26h2s", "Every 1 day, 2 hours and 2 seconds"],
+    ["@weekly", "At 00:00, on Sunday"]
+  ]
+  for pair in all {
+    assert_eq(cron.rule(pair[0])?.describe(), pair[1])
+  }
+
+  let both = cron.rule_with("0 0 13 * fri", cron.Settings(both_days: true))?
+  assert_eq(both.describe(), "At 00:00, on the 13th of the month, and only on Friday")
+}

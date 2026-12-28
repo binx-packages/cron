@@ -1,0 +1,6 @@
+{
+  "name": "cron_examples",
+  "dependencies": {
+    "cron": ".."
+  }
+}

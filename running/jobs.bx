@@ -1,0 +1,108 @@
+/*
+  running/jobs.bx: work with a rule, and what is told about it. An inner part of
+  the cron package: use `import cron`.
+*/
+
+import rules.rule.{Rule}
+import time
+
+// When a run is due and the one before is still going.
+enum Busy {
+  LeaveOut = "leave-out" // no run this time
+  Wait = "wait"          // at once when the other one ends
+  Together = "together"
+  StopOther = "stop-other"
+}
+
+// When runs were lost: the computer slept, the program didn't run (see
+// `Job.last`), or it had no time.
+enum Lost {
+  Once = "once"     // one run for all of them
+  Forget = "forget" // none, unless the last one is less than a minute late
+  Each = "each"     // all of them; of more than 1000, the last 1000
+}
+
+// Work and when to do it: `cron.job` makes one.
+type Job {
+  name: String
+  rule: Rule
+  work: fn(Run) -> !
+  busy: Busy = LeaveOut
+  lost: Lost = Once
+
+  // Milliseconds; a run that takes longer is stopped. 0: no limit.
+  limit: Int = 0
+
+  // When it ran last, from where you keep it. Runs lost since then are made up
+  // for as `lost` says.
+  last: time.Time? = none
+
+  // Also when the scheduler gets it.
+  at_start: Bool = false
+}
+
+// One run of a job.
+type Run {
+  job: String
+
+  // The moment it's for, which may be a while ago: name a day's report by
+  // this, and not by `time.now()`.
+  at: time.Time
+
+  // So many earlier moments were lost, and this run stands for them too: up
+  // to 1000.
+  lost: Int = 0
+}
+
+// Something that happened.
+type Event {
+  job: String
+  at: time.Time // the moment the run is for
+  what: What
+  ms: Int = 0 // how long it took
+
+  // Whether somebody should look at it: everything but `Began` and `Done`.
+  fn is_problem(self) -> Bool {
+    match self.what {
+      Began, Done -> false
+      _ -> true
+    }
+  }
+
+  // One line for a log: "backup of 2027-01-04T02:30:00-05:00 failed: no disk".
+  fn to_text(self) -> String {
+    let what = match self.what {
+      Began -> "began"
+      Done -> "took {self.ms} ms"
+      Failed(message) -> "failed: {message}"
+      Crashed(message) -> "crashed: {message}"
+      Stopped(reason) -> "was stopped: {reason}"
+      Overlapped -> "was left out: the run before is still going"
+      Missed(runs) -> "was missed{runs > 1 ? ", and {runs - 1} more" : ""}"
+    }
+    "{self.job} of {self.at.iso()} {what}"
+  }
+}
+
+enum What {
+  Began
+  Done
+  Failed(message: String)
+  Crashed(message: String)
+  Stopped(reason: String)
+  Overlapped        // the one before was still going
+  Missed(runs: Int) // so many moments have no run
+}
+
+// A job as it is now.
+type Status {
+  name: String
+  rule: Rule
+  next: time.Time?
+  last: time.Time? // the moment of the last run that began
+  going: Int       // runs
+  waiting: Int
+  paused: Bool
+  runs: Int     // since the scheduler has it
+  problems: Int // of those: failed, crashed or stopped
+}

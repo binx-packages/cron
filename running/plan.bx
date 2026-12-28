@@ -1,0 +1,82 @@
+/*
+  running/plan.bx: which runs are due. An inner part of the cron package: use
+  `import cron`.
+
+  It asks no clock and starts nothing: it only calculates.
+*/
+
+import running.jobs.{Lost}
+import rules.rule.{Rule}
+import time
+
+// So many lost moments are looked at.
+let MOST = 1000
+
+// A run that is less late than this isn't a lost one.
+let LATE_MS = 60_000
+
+// A clock that goes back further than this starts everything anew. Less, and no
+// moment has a second run.
+let BACK_MS = 3 * 3600 * 1000
+
+type Plan {
+  runs: List[time.Time]
+
+  // Moments without a run of their own. With a run, it stands for them.
+  lost: Int
+  next: time.Time?
+}
+
+// What to do at `now`, for a job that is due at `next`. `seen`: the clock when
+// it was last looked at.
+fn plan(rule: Rule, next: time.Time, seen: time.Time, now: time.Time, lost: Lost) -> Plan {
+  if seen.unix_ms() - now.unix_ms() > BACK_MS {
+    return Plan([], 0, rule.next(now))
+  }
+  if next.after(now) {
+    return Plan([], 0, next)
+  }
+
+  let moments = passed(rule, next, now)
+  let last = moments[moments.len() - 1]
+  let after = rule.next(last)
+  if lost == jobs.Each {
+    return Plan(moments, 0, after)
+  }
+  if lost == jobs.Forget and now.unix_ms() - last.unix_ms() > LATE_MS {
+    return Plan([], moments.len(), after)
+  }
+  Plan([last], moments.len() - 1, after)
+}
+
+// The moments from `first` to `now`, or the last ones of them.
+private fn passed(rule: Rule, first: time.Time, now: time.Time) -> List[time.Time] {
+  var back: List[time.Time] = []
+  var at: time.Time? = last_of(rule, first, now)
+  while back.len() < MOST {
+    match at {
+      some(t) -> {
+        if t.before(first) {
+          break
+        }
+        back.push(t)
+        at = rule.previous(t)
+      }
+      none -> break
+    }
+  }
+  back.reverse()
+  back
+}
+
+private fn last_of(rule: Rule, first: time.Time, now: time.Time) -> time.Time {
+  let every = rule.every_seconds()
+  if every > 0 {
+    let rounds = (now.unix() - first.unix()) / every
+    return first.add_seconds(rounds * every)
+  }
+
+  // The moment `now` counts too.
+  let t = rule.previous(now.add_seconds(1)) ?? first
+  t.after(now) ? rule.previous(t) ?? first : t
+}

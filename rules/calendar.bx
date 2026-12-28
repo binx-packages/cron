@@ -1,0 +1,284 @@
+/*
+  rules/calendar.bx: the next date and time that a rule allows, and the one
+  before. An inner part of the cron package: use `import cron`.
+
+  It only calculates, on whole numbers, so LLVM compiles it. Nothing here knows
+  of time zones: a time is what a clock on the wall shows, as seconds since
+  1970-01-01 00:00. rules/rule.bx makes moments of them.
+
+  A rule is a list of numbers, in the order of the constants below. Where one
+  has a bit for each value, bit 5 is the value 5.
+*/
+
+import math
+
+let SECONDS = 0
+let MINUTES = 1
+let HOURS = 2
+let DAYS = 3         // 1 to 31
+let MONTHS = 4       // 1 to 12
+let WEEKDAYS = 5     // 0 (Sunday) to 6
+let FROM_LAST = 6    // bit 0: the last day of the month, bit 3: three before it
+let NEAREST = 7      // the weekday nearest to this day: 15W
+let LAST_WEEKDAY = 8 // 1: the last weekday of the month, LW
+let NTH = 9          // bit 7 * (n - 1) + weekday: the n-th one of the month
+let LAST = 10        // the last such weekday of the month
+let WHICH_DAYS = 11  // one of the five below
+let ANY_YEAR = 12    // 1: every year
+let YEARS = 13       // four numbers, of 60 years each, from 1970
+
+let EVERY_DAY = 0
+let BY_DATE = 1
+let BY_WEEKDAY = 2
+let EITHER = 3
+let BOTH = 4
+
+let DAY = 86_400
+
+// No such time.
+let NEVER = -1 << 62
+
+// So many years are looked at: all that a rule can name.
+let YEARS_AHEAD = 240
+
+// ================================================================ dates
+
+// Days since 1970-01-01.
+fn days_of(year: Int, month: Int, day: Int) -> Int {
+  let y = month <= 2 ? year - 1 : year
+  let era = (y >= 0 ? y : y - 399) / 400
+  let of_era = y - era * 400
+  let of_year = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
+  era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+// The date of a day as one number: year * 512 + month * 32 + day.
+fn date_of(days: Int) -> Int {
+  let z = days + 719_468
+  let era = (z >= 0 ? z : z - 146_096) / 146_097
+  let doe = z - era * 146_097
+  let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+  let month = mp < 10 ? mp + 3 : mp - 9
+  let year = yoe + era * 400 + (month <= 2 ? 1 : 0)
+  year * 512 + month * 32 + doy - (153 * mp + 2) / 5 + 1
+}
+
+private fn length_of(year: Int, month: Int) -> Int {
+  if month == 2 {
+    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) ? 29 : 28
+  }
+  month == 4 or month == 6 or month == 9 or month == 11 ? 30 : 31
+}
+
+// 0 for a Sunday.
+fn weekday_of(days: Int) -> Int {
+  ((days + 4) % 7 + 7) % 7
+}
+
+// ================================================================ the days of a month
+
+// Bits 1, 8, 15, 22 and 29.
+let WEEKLY = 0x2040_8102
+
+// Bits 0, 7, 14, 21 and 28.
+let EACH_NTH = 0x1020_4081
+
+// A bit for each day of the month that the rule allows.
+fn days_in(rule: List[Int], year: Int, month: Int) -> Int {
+  let size = length_of(year, month)
+  let all = (1 << (size + 1)) - 2
+  let which = rule[WHICH_DAYS]
+  if which == EVERY_DAY {
+    return all
+  }
+  let first = weekday_of(days_of(year, month, 1))
+  let dates = which == BY_WEEKDAY ? 0 : by_date(rule, first, size)
+  let weekdays = which == BY_DATE ? 0 : by_weekday(rule, first, size)
+  (which == BOTH ? dates & weekdays : dates | weekdays) & all
+}
+
+// `first`: the weekday of the 1st. `size`: the days in the month.
+private fn by_date(rule: List[Int], first: Int, size: Int) -> Int {
+  var dates = rule[DAYS]
+  var some = rule[FROM_LAST]
+  while some != 0 {
+    dates = dates | 1 << size >> math.trailing_zeros(some)
+    some = some & (some - 1)
+  }
+  some = rule[NEAREST] & ((1 << (size + 1)) - 2)
+  while some != 0 {
+    let day = math.trailing_zeros(some)
+    let weekday = (first + day - 1) % 7
+    // Saturday goes back to Friday and Sunday on to Monday, in the same month.
+    let moved = weekday == 6 ? (day > 1 ? day - 1 : 3) : weekday == 0 ? (day < size ? day + 1 : size - 2) : day
+    dates = dates | 1 << moved
+    some = some & (some - 1)
+  }
+  if rule[LAST_WEEKDAY] != 0 {
+    let weekday = (first + size - 1) % 7
+    dates = dates | 1 << (weekday == 6 ? size - 1 : weekday == 0 ? size - 2 : size)
+  }
+
+  dates
+}
+
+private fn by_weekday(rule: List[Int], first: Int, size: Int) -> Int {
+  var weekdays = 0
+  for d in 0..7 {
+    // The first such weekday of the month is day 1 + `ahead`.
+    let ahead = (d - first + 7) % 7
+    if rule[WEEKDAYS] >> d & 1 != 0 {
+      weekdays = weekdays | WEEKLY << ahead
+    }
+    var nth = rule[NTH] >> d & EACH_NTH
+    while nth != 0 {
+      weekdays = weekdays | 1 << (1 + ahead + math.trailing_zeros(nth))
+      nth = nth & (nth - 1)
+    }
+    if rule[LAST] >> d & 1 != 0 {
+      weekdays = weekdays | 1 << (ahead + 29 <= size ? ahead + 29 : ahead + 22)
+    }
+  }
+
+  weekdays
+}
+
+private fn has_year(rule: List[Int], year: Int) -> Bool {
+  let i = year - 1970
+  rule[ANY_YEAR] != 0 or i >= 0 and i < 240 and rule[YEARS + i / 60] >> (i % 60) & 1 != 0
+}
+
+// ================================================================ forwards
+
+// The lowest bit from `from` on; 64 when there is none.
+private fn from_bit(bits: Int, from: Int) -> Int {
+  from > 62 ? 64 : math.trailing_zeros(bits >> from << from)
+}
+
+// The first allowed second of a day, from `at` on; -1: none.
+private fn time_from(rule: List[Int], at: Int) -> Int {
+  let hour = at / 3600
+  let minute = at / 60 % 60
+  let h = from_bit(rule[HOURS], hour)
+  if h > 23 {
+    return -1
+  }
+  if h == hour {
+    let m = from_bit(rule[MINUTES], minute)
+    if m == minute {
+      let s = from_bit(rule[SECONDS], at % 60)
+      if s < 60 {
+        return h * 3600 + m * 60 + s
+      }
+    }
+    let next = m == minute ? from_bit(rule[MINUTES], minute + 1) : m
+    if next < 60 {
+      return h * 3600 + next * 60 + from_bit(rule[SECONDS], 0)
+    }
+  }
+  let next = h == hour ? from_bit(rule[HOURS], hour + 1) : h
+  next > 23 ? -1 : next * 3600 + from_bit(rule[MINUTES], 0) * 60 + from_bit(rule[SECONDS], 0)
+}
+
+// The first allowed time from `at` on; NEVER.
+fn next(rule: List[Int], at: Int) -> Int {
+  let start = (at >= 0 ? at : at - DAY + 1) / DAY
+  let date = date_of(start)
+  var year = date >> 9
+  var month = date >> 5 & 15
+  var day = date & 31
+  var second = at - start * DAY
+  let last = year + YEARS_AHEAD
+  while year < last {
+    // On to a month of the rule.
+    let allowed = has_year(rule, year) ? rule[MONTHS] >> month : 0
+    if allowed & 1 != 0 {
+      var days = days_in(rule, year, month) >> day << day
+      while days != 0 {
+        let d = math.trailing_zeros(days)
+        let time = time_from(rule, d == day ? second : 0)
+        if time >= 0 {
+          return days_of(year, month, d) * DAY + time
+        }
+        days = days & (days - 1)
+      }
+    }
+    day = 0
+    second = 0
+    month += allowed >> 1 == 0 ? 13 : 1 + math.trailing_zeros(allowed >> 1)
+    if month > 12 {
+      month = 1
+      year++
+    }
+  }
+  NEVER
+}
+
+// ================================================================ backwards
+
+// The highest bit up to `to`; -1 when there is none.
+private fn to_bit(bits: Int, to: Int) -> Int {
+  let some = to < 0 ? 0 : bits & ((2 << to) - 1)
+  63 - math.leading_zeros(some)
+}
+
+// The last allowed second of a day, up to `at`; -1: none.
+private fn time_to(rule: List[Int], at: Int) -> Int {
+  let hour = at / 3600
+  let minute = at / 60 % 60
+  let h = to_bit(rule[HOURS], hour)
+  if h < 0 {
+    return -1
+  }
+  if h == hour {
+    let m = to_bit(rule[MINUTES], minute)
+    if m == minute {
+      let s = to_bit(rule[SECONDS], at % 60)
+      if s >= 0 {
+        return h * 3600 + m * 60 + s
+      }
+    }
+    let before = m == minute ? to_bit(rule[MINUTES], minute - 1) : m
+    if before >= 0 {
+      return h * 3600 + before * 60 + to_bit(rule[SECONDS], 59)
+    }
+  }
+  let before = h == hour ? to_bit(rule[HOURS], hour - 1) : h
+  before < 0 ? -1 : before * 3600 + to_bit(rule[MINUTES], 59) * 60 + to_bit(rule[SECONDS], 59)
+}
+
+// The last allowed time up to `at`; NEVER.
+fn previous(rule: List[Int], at: Int) -> Int {
+  let start = (at >= 0 ? at : at - DAY + 1) / DAY
+  let date = date_of(start)
+  var year = date >> 9
+  var month = date >> 5 & 15
+  var day = date & 31
+  var second = at - start * DAY
+  let last = year - YEARS_AHEAD
+  while year > last {
+    let allowed = has_year(rule, year) ? rule[MONTHS] & ((2 << month) - 1) : 0
+    if allowed >> month != 0 {
+      var days = days_in(rule, year, month) & ((2 << day) - 1)
+      while days != 0 {
+        let d = 63 - math.leading_zeros(days)
+        let time = time_to(rule, d == day ? second : DAY - 1)
+        if time >= 0 {
+          return days_of(year, month, d) * DAY + time
+        }
+        days = days & ((1 << d) - 1)
+      }
+    }
+    day = 31
+    second = DAY - 1
+    let before = allowed & ((1 << month) - 1)
+    month = before == 0 ? 0 : 63 - math.leading_zeros(before)
+    if month < 1 {
+      month = 12
+      year--
+    }
+  }
+  NEVER
+}
