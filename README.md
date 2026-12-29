@@ -1,6 +1,6 @@
 # cron
 
-Work at certain hours, for [BinX](https://binx-lang.org): the rules of cron (`30 2 * * 1-5`), when they come next, and a scheduler that runs your functions. In Laravel this is `Schedule::call(...)->cron(...)`, without the line in the server's crontab.
+Work at certain hours, for [BinX](https://binx-lang.org): the rules of cron (`30 2 * * 1-5`), when they come next, and a scheduler that runs your functions. It runs inside your program: no line in the server's crontab.
 
 ```binx
 import cron
@@ -48,7 +48,7 @@ binx add github.com/binx-packages/cron
 - [Runs that were lost](#runs-that-were-lost)
 - [What happened](#what-happened)
 - [Stopping](#stopping)
-- [Compared with Go, Rust and Laravel](#compared-with-go-rust-and-laravel)
+- [Compared with other libraries](#compared-with-other-libraries)
 - [Speed](#speed)
 - [Limits](#limits)
 - [Tests](#tests)
@@ -318,7 +318,7 @@ s.run_until_stopped(30_000)
 
 At the end of `main`, this waits for Ctrl+C or for what Docker, Kubernetes and systemd send to stop a program. From then on nothing begins, and what is going has 30 seconds to end. The rest is stopped, and you get the names of those jobs. `s.stop(ms)` does it without waiting for a signal.
 
-## Compared with Go, Rust and Laravel
+## Compared with other libraries
 
 Go's is [robfig/cron](https://github.com/robfig/cron) 3.0.1; Rust's are [croner](https://crates.io/crates/croner) 3 and [cron](https://crates.io/crates/cron) 0.15. Each answer comes from a program that tried it.
 
