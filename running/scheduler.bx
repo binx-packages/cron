@@ -50,6 +50,7 @@ private enum Ask {
 // A scheduler that is running. A copy is the same one.
 type Scheduler {
   private asks: Channel[Ask]
+  private server: Process
 
   // From now on. No other job may have its name.
   fn add(self, job: Job) -> ! {
@@ -84,8 +85,8 @@ type Scheduler {
   // Every job as it is now, in the order they were added.
   fn jobs(self) -> List[Status] {
     let reply: Channel[List[Status]] = channel(1)
-    self.asks.send(All(reply))
-    reply.receive() ?? []
+    self.say(All(reply))
+    heard(reply, self.server) ?? []
   }
 
   // Starts nothing more, gives what is going `ms` milliseconds to end, and stops
@@ -93,8 +94,8 @@ type Scheduler {
   @ignorable
   fn stop(self, ms: Int) -> List[String] {
     let reply: Channel[List[String]] = channel(1)
-    self.asks.send(Stop(ms, reply))
-    reply.receive() ?? []
+    self.say(Stop(ms, reply))
+    heard(reply, self.server) ?? []
   }
 
   // Waits for Ctrl+C or a request to stop (what Docker and systemd send), then
@@ -111,11 +112,30 @@ type Scheduler {
     }
   }
 
+  // To one that has stopped, nothing: nobody would take it out again.
+  private fn say(self, ask: Ask) {
+    if not self.server.ended() {
+      self.asks.send(ask)
+    }
+  }
+
   private fn yes(self, ask: fn(Channel[Bool]) -> Ask) -> Bool {
     let reply: Channel[Bool] = channel(1)
-    self.asks.send(ask(reply))
-    reply.receive() ?? false
+    self.say(ask(reply))
+    heard(reply, self.server) ?? false
   }
+}
+
+// The scheduler's answer, or `none` when it has stopped. Looked at again now and then: it
+// may have ended just before it was asked.
+private fn heard[T](reply: Channel[T], server: Process) -> T? {
+  while not server.ended() {
+    match reply.receive_within(5_000) {
+      Message(got) -> return got
+      _ -> {}
+    }
+  }
+  reply.receive_within(0).value()
 }
 
 fn start(jobs: List[Job], options: Options) -> Scheduler! {
@@ -123,11 +143,14 @@ fn start(jobs: List[Job], options: Options) -> Scheduler! {
   let events: Channel[Event] = channel(MOST_EVENTS)
   let teller = spawn tell_all(events, options.tell)
   let zone = options.zone ?? time.utc_zone()
-  spawn serve(State(asks, events, teller, zone, time.now().in_zone(zone)))
+  let server = spawn serve(State(asks, events, teller, zone, time.now().in_zone(zone)))
 
-  let s = Scheduler(asks)
+  let s = Scheduler(asks, server)
   for job in jobs {
-    s.add(job)?
+    s.add(job) catch e {
+      s.stop(0)
+      return e
+    }
   }
   s
 }
@@ -176,10 +199,19 @@ private fn serve(first: State) {
           s.going = []
           s.stopped = true
           reply.send(left)
+          break
         }
         _ -> s = answered(s, ask)
       }
       _ -> {}
+    }
+  }
+
+  // Stopped: who asked in the same moment hears it, and this process ends.
+  while true {
+    match s.asks.receive_within(20) {
+      Message(ask) -> s = answered(s, ask)
+      _ -> break
     }
   }
 }
@@ -334,7 +366,7 @@ private fn answered(before: State, ask: Ask) -> State {
       }
     }
     Ended(id, how) -> s = ended(s, id, how)
-    Stop(_, _) -> {}
+    Stop(_, reply) -> reply.send([]) // another one is stopping it
   }
   s
 }

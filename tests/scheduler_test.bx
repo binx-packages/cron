@@ -1,5 +1,6 @@
 // The scheduler, with rules of every second.
 
+import process
 import command
 import cron
 import helping.{iso}
@@ -328,4 +329,42 @@ fn test_events_as_text() -> ! {
   }
   assert_eq(out, ["began", "took 12 ms", "failed: no disk", "crashed: oh", "was stopped: late", "was left out: the run before is still going", "was missed", "was missed, and 2 more"])
   assert_eq(problems, 6)
+}
+
+// A scheduler that was stopped, or that couldn't begin, leaves no process behind.
+fn test_a_stopped_scheduler_leaves_no_process() -> ! {
+  let before = process.stats().processes
+  for _ in 0..100 {
+    let s = cron.start([cron.job("a", "@yearly", quiet)?])
+    s.stop(0)
+    match cron.start([cron.job("a", "@yearly", quiet)?, cron.job("a", "@yearly", quiet)?]) {
+      ok(_) -> assert(false, "two of the same name")
+      err(e) -> assert(e.message.contains("already"), e.message)
+    }
+  }
+  for _ in 0..200 {
+    if process.stats().processes <= before {
+      break
+    }
+    time.sleep(10)
+  }
+  assert_eq(process.stats().processes, before)
+}
+
+// Long after it stopped, and when two stop it at once, everybody gets an answer.
+fn test_asking_one_that_stopped() -> ! {
+  let s = cron.start([cron.job("long", "@daily", sleeper(60_000))?])
+  s.run_now("long")
+  let second: Channel[Int] = channel(1)
+  spawn stop_too(s, second)
+  s.stop(300)
+  assert_eq(second.receive_within(7_000).value() ?? -1, 0)
+  time.sleep(100)
+  assert_eq(s.stop(0), [])
+  assert_eq(s.jobs().len(), 0)
+}
+
+private fn stop_too(s: cron.Scheduler, out: Channel[Int]) {
+  time.sleep(50)
+  out.send(s.stop(0).len())
 }

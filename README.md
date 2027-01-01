@@ -316,7 +316,7 @@ The function is called for one event after the other. If it's slow, the runs don
 s.run_until_stopped(30_000)
 ```
 
-At the end of `main`, this waits for Ctrl+C or for what Docker, Kubernetes and systemd send to stop a program. From then on nothing begins, and what is going has 30 seconds to end. The rest is stopped, and you get the names of those jobs. `s.stop(ms)` does it without waiting for a signal.
+At the end of `main`, this waits for Ctrl+C or for what Docker, Kubernetes and systemd send to stop a program. From then on nothing begins, and what is going has 30 seconds to end. The rest is stopped, and you get the names of those jobs. `s.stop(ms)` does it without waiting for a signal. A scheduler that has stopped leaves no process behind, so a program can start and stop as many as it likes.
 
 ## Compared with other libraries
 
